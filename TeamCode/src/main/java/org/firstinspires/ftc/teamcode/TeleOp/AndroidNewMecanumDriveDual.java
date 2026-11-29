@@ -1,10 +1,13 @@
 package org.firstinspires.ftc.teamcode.TeleOp;
 
 import android.annotation.SuppressLint;
+import android.util.Size;
 
 import com.qualcomm.robotcore.eventloop.opmode.LinearOpMode;
 import com.qualcomm.robotcore.eventloop.opmode.TeleOp;
 import com.qualcomm.robotcore.hardware.DcMotor;
+import com.qualcomm.robotcore.hardware.IMU;
+import com.qualcomm.hardware.rev.RevHubOrientationOnRobot;
 import com.qualcomm.robotcore.hardware.DcMotorEx;
 import com.qualcomm.robotcore.hardware.Servo;
 import com.qualcomm.robotcore.hardware.VoltageSensor;
@@ -12,28 +15,64 @@ import com.qualcomm.robotcore.util.ElapsedTime;
 import com.qualcomm.robotcore.util.Range;
 import org.firstinspires.ftc.robotcore.external.Telemetry;
 import org.firstinspires.ftc.robotcore.external.navigation.CurrentUnit;
+import org.firstinspires.ftc.robotcore.external.navigation.AngleUnit;
+import org.firstinspires.ftc.robotcore.external.navigation.DistanceUnit;
+import org.firstinspires.ftc.robotcore.external.hardware.camera.WebcamName;
+import org.firstinspires.ftc.vision.VisionPortal;
+import org.firstinspires.ftc.vision.apriltag.AprilTagProcessor;
+import org.firstinspires.ftc.vision.apriltag.AprilTagDetection;
+import org.firstinspires.ftc.vision.apriltag.AprilTagClusterDetection;
+import org.firstinspires.ftc.vision.apriltag.AprilTagGameDatabase;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Locale;
 
 /**
- * HELIX HYDRAULICS #25879 - competition TeleOp.
- * Updated shooter controller: lower integral windup, fast overspeed cutback.
- * Intake X=forward hold, D-pad LEFT=reverse hold; timeout 10 seconds.
- * A=shooter toggle, B=stick toggle, Y=manual gate hold (any RPM).
- * INIT D-pad UP/DOWN changes gate travel; Y previews motion with motor OFF.
- * During match hold RB + D-pad UP/DOWN to trim gate travel (+/-0.010).
- * D-pad UP/DOWN=target +/-10 RPM, LB=diagnostics.
- * Left stick drive/strafe; right stick turn; LT/RT precision.
- * Preserves RUN_WITHOUT_ENCODER and existing hardware names/directions.
- * RPM conversion assumes 28 encoder ticks per motor revolution (1:1).
+ * HELIX HYDRAULICS #25879 - competition TeleOp, FTC SDK 12.0.
+ * BOTH gamepads: A shooter toggle; B stick toggle; X intake hold;
+ * D-pad LEFT reverse intake; Y manual gate hold (any RPM).
+ * D-pad RIGHT hold = align to an upright HIVE on your alliance (turn only).
+ * Release to stop aiming; joysticks or Y cancel aim until released. Camera acquires heading; IMU turns in bounded steps; camera validates.
+ * INIT D-pad LEFT=RED, RIGHT=BLUE; UP/DOWN jog both flower servos.
+ * Optional INIT camera calibration: align the ball exit at exactly 35 in
+ * horizontally from the center of the HIVE mouth; hold A for 1 second.
+ * Gate stays CLOSED; drivetrain, shooter and intake remain OFF in INIT.
+ * Match D-pad UP/DOWN +/-10 RPM; START + UP/DOWN gate travel trim.
+ * BACK (front center button) diagnostics; L3/R3 hold precision drive/turn.
+ * ALL FOUR REAR BUMPERS/TRIGGERS ARE UNUSED.
+ * Preserves original hardware names, motor directions, PI coefficients and
+ * 28 ticks/motor revolution (1:1). Test aiming with shooter OFF first.
  */
-@TeleOp(name = "25879 - Competition TeleOp Dual")
+@TeleOp(name = "25879 - Luca Competition TeleOp Dual")
 public class AndroidNewMecanumDriveDual extends LinearOpMode {
     private DcMotor frontLeft, backLeft, frontRight, backRight;
     private DcMotorEx shooter;
     private DcMotor ballPusher;
     private Servo gate, stick;
+    // Expansion Hub: port 1 flower1 (robot right), port 2 flower2 (robot left).
+    // The names, not the physical port numbers, identify them in hardwareMap.
+    private Servo flower1, flower2;
+    private boolean flowerServosReady;
+    private boolean flowerCommanded;
+    // Shared normalized position. No servo motion until the driver jogs it.
+    private static final double FLOWER_TEST_START = 0.50;
+    private static final double FLOWER_TEST_MIN = 0.0;
+    private static final double FLOWER_TEST_MAX = 1.0;
+    private static final double FLOWER_JOG_STEP = 0.01;
+    private static final long FLOWER_JOG_PERIOD_NS = 80_000_000L;
+    // Set true if flower2 is mechanically mirrored and needs opposite
+    // electrical direction for matching mechanical motion.
+    private static final boolean FLOWER2_REVERSED = false;
+    private double flowerTestPosition = FLOWER_TEST_START;
+    private long lastFlowerJogNs;
+    private int lastFlowerJogDirection;
+    private String flowerStatus = "NOT CONFIGURED";
 
     // Shooter speed control. Adjust after measured on-robot testing.
-    private static final double DEFAULT_TARGET_RPM = 2650.0;
+    private static final double DEFAULT_TARGET_RPM = 2550.0;
+    // Keep the previously tuned feed-forward calibration independent of starting RPM.
+    private static final double FEEDFORWARD_REFERENCE_RPM = 2650.0;
     private static final double RPM_STEP = 10.0;
     private static final double MIN_TARGET_RPM = 0.0;
     private static final double MAX_TARGET_RPM = 6000.0;
@@ -50,9 +89,13 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
     private static final double STARTUP_POWER_RAMP_PER_S = 0.60;
     private static final double OVERSPEED_COAST_RPM = 130.0;
     private static final double OVERSPEED_RESUME_RPM = 30.0;
-    private static final double RPM_READY_BAND = 20.0;
-    private static final double RPM_RAW_BAND = 50.0;
-    private static final double RPM_READY_TIME_MS = 350.0;
+    // Readiness is an indicator, not a gate interlock. Tune by shot tests.
+    private static final double RPM_READY_BAND = 60.0;
+    private static final double RPM_RAW_BAND = 100.0;
+    private static final double RPM_READY_TIME_MS = 160.0;
+    // Hysteresis prevents flicker, but a significant shot-induced dip clears READY.
+    private static final double RPM_READY_EXIT_BAND = 80.0;
+    private static final double RPM_RAW_EXIT_BAND = 125.0;
 
     private double targetRPM = DEFAULT_TARGET_RPM;
     private double actualRPM = 0;
@@ -65,15 +108,18 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
     private boolean overspeedCoasting = false;
     private boolean rpmInRange = false;
     private boolean rpmReady = false;
+    private boolean freshRpmControlSample = false;
+    private int consecutiveReadySamples = 0;
     private final ElapsedTime controlTimer = new ElapsedTime();
     private final ElapsedTime spinupTimer = new ElapsedTime();
     private final ElapsedTime stableTimer = new ElapsedTime();
 
     // GATE POSITION DEFAULTS: set GATE_DEFAULT_OPEN to the desired open position.
-    // The gate starts CLOSED (0.189) and opens to 0.309 when Y is held.
+    // The gate starts CLOSED (0.189) and opens to 0.349 when Y is held.
+    // Default travel = 0.160, matching the Driver Hub gate setup screenshot.
     // Legal GATE_DEFAULT_OPEN range with current limits: 0.209 through 0.500.
     private static final double GATE_CLOSED = 0.189;
-    private static final double GATE_DEFAULT_OPEN = 0.309;
+    private static final double GATE_DEFAULT_OPEN = 0.349;
     private static final double GATE_TRAVEL_STEP = 0.010;
     private static final double GATE_TRAVEL_MIN = 0.020;
     private static final double GATE_TRAVEL_MAX = 0.311;
@@ -104,22 +150,172 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
 
     private boolean lastA1, lastA2, lastB1, lastB2;
     private boolean lastUp1, lastUp2, lastDown1, lastDown2;
-    private boolean lastLB1, lastLB2;
+    private boolean lastBack1, lastBack2;
     private static final double LOW_BATTERY_V = 11.5;
     private static final double CRITICAL_BATTERY_V = 11.0;
     private boolean detailsPage = false;
     private final ElapsedTime screenTimer = new ElapsedTime();
-    private final ElapsedTime readyFlashTimer = new ElapsedTime();
+    // ---------------- BIOBUZZ VISION / AIM ----------------
+    private enum Alliance { NOT_SELECTED, RED, BLUE }
+    private Alliance alliance = Alliance.NOT_SELECTED;
+    private VisionPortal visionPortal;
+    private AprilTagProcessor aprilTags;
+    private String cameraStatus = "OPENING";
+    private double cameraFps = 0;
+
+    // Measured from camera lens to horizontal ball release centerline (inches).
+    // Update if the camera is moved. Assumes no camera roll.
+    private static final double SHOOTER_OFFSET_RIGHT_IN = 4.5;
+    private static final double SHOOTER_OFFSET_FORWARD_IN = 1.5;
+    private static final double CAMERA_PITCH_UP_DEG = 45.0; // approximate measured tilt; refine on robot
+    // These are persistent Java defaults. Optional INIT calibration is session-only.
+    private static final double CAMERA_YAW_LEFT_DEG = 0.0;
+    private static final double CAMERA_HORIZONTAL_SCALE = 1.0;
+    private double calibratedCameraYawDeg = CAMERA_YAW_LEFT_DEG;
+    private double calibratedRangeScale = CAMERA_HORIZONTAL_SCALE;
+    // Desired horizontal distance from the ball release centerline to HIVE.
+    // This is a driver guidance reference only; tune it using shot tests.
+    private static final double DESIRED_SHOT_DISTANCE_IN = 60.0;
+    // Physical tape-measure calibration distance (not a shooting setpoint):
+    // horizontal distance from the ball release point to the HIVE mouth center.
+    private static final double CALIBRATION_DISTANCE_IN = 35.0;
+    private static final double STRAFE_GUIDE_DEADBAND_IN = 1.0;
+    private static final double RANGE_GUIDE_DEADBAND_IN = 2.0;
+
+    // Require a repeatable stationary cluster before trusting its guidance.
+    private static final int VISION_WINDOW = 7;
+    private static final int VISION_MIN_INLIERS = 5;
+    private static final double RANGE_SPREAD_IN = 3.0;
+    private static final double BEARING_SPREAD_DEG = 1.5;
+    private static final double HEIGHT_SPREAD_IN = 3.0;
+    private static final long VISION_MAX_AGE_NS = 250_000_000L;
+    private static final long VISION_WINDOW_AGE_NS = 1_300_000_000L;
+
+    // IMU heading is positive CCW/left. Use the exact orientation of the REV hub.
+    private static final String IMU_NAME = "imu";
+    private static final RevHubOrientationOnRobot.LogoFacingDirection IMU_LOGO =
+            RevHubOrientationOnRobot.LogoFacingDirection.UP;
+    private static final RevHubOrientationOnRobot.UsbFacingDirection IMU_USB =
+            RevHubOrientationOnRobot.UsbFacingDirection.BACKWARD;
+    private IMU imu;
+    private boolean imuInitialized, imuValid;
+    private double imuYaw, imuRate;
+    private long imuReadNs, lastImuAttemptNs;
+    private String imuStatus = "NOT INITIALIZED";
+    private static final long IMU_READ_PERIOD_NS = 20_000_000L;
+    private static final long IMU_MAX_AGE_NS = 100_000_000L;
+
+    // Small one-direction IMU steps, slow and rate-damped. Never reverse
+    // within the same hold, even if a camera estimate changes direction.
+    private static final double AIM_DEADBAND_DEG = 2.0;         // camera validation tolerance
+    private static final double AIM_IMU_TOLERANCE_DEG = 0.75;
+    private static final double AIM_MAX_STEP_DEG = 4.0;
+    private static final double AIM_MAX_PLAN_DEG = 35.0;
+    private static final double AIM_MAX_FINAL_CORRECTION_DEG = 3.0;
+    private static final double AIM_MAX_VALIDATION_RESIDUAL_DEG = 8.0;
+    private static final double AIM_KP = 0.040;
+    private static final double AIM_KD = 0.0018;
+    private static final double AIM_MIN_POWER = 0.09;
+    private static final double AIM_MAX_POWER = 0.15;
+    private static final double AIM_COAST_LEAD_S = 0.035;
+    private static final double AIM_STATIONARY_RATE_DEG_S = 4.0;
+    // Positive manual turn is right. Positive IMU/camera yaw is left.
+    private static final double AIM_TURN_SIGN = -1.0;
+    private static final long AIM_SETTLE_NS = 180_000_000L;
+    private static final long AIM_STEP_TIMEOUT_NS = 800_000_000L;
+    private static final long AIM_SESSION_TIMEOUT_NS = 8_000_000_000L;
+    private static final int AIM_MAX_STEPS = 16;
+    private static final int AIM_MAX_CAMERA_CORRECTIONS = 1;
+
+    private enum AimPhase { IDLE, ACQUIRE, TURN_STEP, STEP_SETTLE, VALIDATE, DONE, FAILED }
+    private AimPhase aimPhase = AimPhase.IDLE;
+    private double planOriginYaw, planTargetYaw, planDirection;
+    private double stepOriginYaw, stepTargetYaw, stepDirection;
+    private double firstPlanDirection, firstPlanYaw;
+    private int aimSteps, cameraCorrections;
+    private long aimSessionStartNs, stepStartNs, settleEndNs;
+    private boolean aimWasHeld, aimNeedsRelease, aimBrakeEnabled;
+    private DcMotor.ZeroPowerBehavior[] previousDriveZero;
+    private String aimStatus = "MANUAL";
+    private long lastManualMotionNs;
+
+    // One-point calibration is optional, in INIT only. Requires EXACTLY
+    // CALIBRATION_DISTANCE_IN, measured horizontally from ball exit to HIVE mouth.
+    // A one-second hold queues a calibration; result stays visible until retried.
+    private static final long CALIBRATION_HOLD_NS = 1_000_000_000L;
+    private static final long CALIBRATION_CAPTURE_TIMEOUT_NS = 6_000_000_000L;
+    private static final long INIT_DISPLAY_PERIOD_NS = 650_000_000L;
+    private static final long INIT_CAMERA_STATUS_DEBOUNCE_NS = 750_000_000L;
+    private long calibrationHoldStartNs, calibrationDeadlineNs;
+    private boolean calibrationConsumed, calibrationRequested, calibrationSucceeded;
+    private String calibrationStatus = "NOT CALIBRATED";
+    private boolean initCameraReady, initCameraCandidate;
+    private long initCameraCandidateSinceNs;
+
+    private static class HivePose {
+        final String name;
+        final int visibility;
+        final double cameraDistance, cameraBearing, shooterDistance, shooterBearing, roll;
+        final double cameraX, cameraY, cameraZ, cameraDistance3D, elevation, pitch, yaw;
+        final double cameraGroundDistance, targetHeightAboveLens;
+        final double rawLevelX, rawLevelY, shooterX, shooterY;
+        final long receiptNs;
+        HivePose(String name, int visibility, double cameraDistance, double cameraBearing,
+                 double shooterDistance, double shooterBearing, double roll, long receiptNs,
+                 double cameraX, double cameraY, double cameraZ,
+                 double elevation, double pitch, double yaw,
+                 double cameraGroundDistance, double targetHeightAboveLens,
+                 double rawLevelX, double rawLevelY, double shooterX, double shooterY) {
+            this.name = name;
+            this.visibility = visibility;
+            this.cameraDistance = cameraDistance;
+            this.cameraBearing = cameraBearing;
+            this.shooterDistance = shooterDistance;
+            this.shooterBearing = shooterBearing;
+            this.roll = roll;
+            this.receiptNs = receiptNs;
+            this.cameraX = cameraX;
+            this.cameraY = cameraY;
+            this.cameraZ = cameraZ;
+            this.cameraDistance3D = Math.hypot(cameraDistance, cameraZ);
+            this.elevation = elevation;
+            this.pitch = pitch;
+            this.yaw = yaw;
+            this.cameraGroundDistance = cameraGroundDistance;
+            this.targetHeightAboveLens = targetHeightAboveLens;
+            this.rawLevelX = rawLevelX;
+            this.rawLevelY = rawLevelY;
+            this.shooterX = shooterX;
+            this.shooterY = shooterY;
+        }
+    }
+
+    private final List<HivePose> poseWindow = new ArrayList<>();
+    private HivePose latestPose;
+    // Raw clusters from the latest processed frame, including those not eligible
+    // for aiming. Diagnostic-only; never used to command the drivetrain.
+    private List<AprilTagDetection> visibleDetections = new ArrayList<>();
+    private long visibleFrameNs;
+    private boolean visionStable;
+    private int visionInliers;
+    private double stableDistance, stableBearing, stableX, stableY;
+    private double stableRawLevelX, stableRawLevelY, stableGround, stableHeight, stableSlant;
+    private String lockedHive;
 
     @Override
     public void runOpMode() {
         initializeHardware();
-        tuneGateBeforeStart();
-        if (isStopRequested()) return;
-        controlTimer.reset();
-        screenTimer.reset();
-        readyFlashTimer.reset();
         try {
+            initializeImu();
+            initializeVision();
+            runInitSetup();
+            if (isStopRequested()) return;
+            controlTimer.reset();
+            screenTimer.reset();
+            // A held aim button from INIT must be released after START.
+            aimNeedsRelease = gamepad1.dpad_right || gamepad2.dpad_right;
+            if (aimNeedsRelease) aimStatus = "RELEASE AIM AFTER START";
+            clearPoseWindow();
             while (opModeIsActive()) {
                 updateButtons();
                 updateShooter();
@@ -131,7 +327,11 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
             }
         } finally {
             stopAllMotors();
+            restoreDriveZeroBehavior();
             gate.setPosition(GATE_CLOSED);
+            if (visionPortal != null) {
+                try { visionPortal.close(); } catch (RuntimeException ignored) { }
+            }
         }
     }
 
@@ -144,6 +344,7 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
         ballPusher = hardwareMap.get(DcMotor.class, "ballPusher");
         gate = hardwareMap.get(Servo.class, "gate");
         stick = hardwareMap.get(Servo.class, "stick");
+        initializeFlowerServos();
 
         backLeft.setDirection(DcMotor.Direction.FORWARD);
         frontLeft.setDirection(DcMotor.Direction.REVERSE);
@@ -160,42 +361,147 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
         telemetry.setMsTransmissionInterval(200);
     }
 
-    // Runs in INIT, before pressing START. Shooter and intake remain OFF.
-    @SuppressLint("DefaultLocale")
-    private void tuneGateBeforeStart() {
-        boolean previousUp = false;
-        boolean previousDown = false;
+    // The two flower servos are optional so missing new config cannot prevent
+    // manual TeleOp. Both are required for synchronized movement.
+    private void initializeFlowerServos() {
+        try {
+            flower1 = hardwareMap.get(Servo.class, "flower1");
+            flower2 = hardwareMap.get(Servo.class, "flower2");
+            if (flower1 == flower2) {
+                flowerStatus = "CHECK TWO DISTINCT SERVOS";
+                return;
+            }
+            flowerServosReady = true;
+            // getPosition is the last SDK command, not a measured horn angle.
+            // Reuse a valid last right-servo command; otherwise start near center.
+            double right = flower1.getPosition();
+            if (finite(right) && right >= FLOWER_TEST_MIN && right <= FLOWER_TEST_MAX) {
+                flowerTestPosition = right;
+            }
+            flowerStatus = "READY - NOT MOVED";
+        } catch (RuntimeException e) {
+            flowerServosReady = false;
+            flowerStatus = "CHECK flower1 / flower2 CONFIG";
+        }
+    }
+
+    private void updateFlowerJogInInit(long now) {
+        boolean up = gamepad1.dpad_up || gamepad2.dpad_up;
+        boolean down = gamepad1.dpad_down || gamepad2.dpad_down;
+        int direction = up == down ? 0 : up ? 1 : -1;
+        if (!flowerServosReady || direction == 0) {
+            lastFlowerJogDirection = 0;
+            return;
+        }
+        if (calibrationRequested) {
+            lastFlowerJogDirection = 0;
+            return; // Keep the robot stationary during vision capture.
+        }
+        if (direction == lastFlowerJogDirection
+                && now - lastFlowerJogNs < FLOWER_JOG_PERIOD_NS) return;
+        lastFlowerJogDirection = direction;
+        lastFlowerJogNs = now;
+        double next = Range.clip(flowerTestPosition + direction * FLOWER_JOG_STEP,
+                FLOWER_TEST_MIN, FLOWER_TEST_MAX);
+        if (flowerCommanded && next == flowerTestPosition) return;
+        try {
+            // Same logical command and same control iteration for both servos.
+            flower1.setPosition(next);
+            flower2.setPosition(FLOWER2_REVERSED ? 1.0 - next : next);
+            flowerTestPosition = next;
+            flowerCommanded = true;
+            flowerStatus = "HOLDING POSITION";
+        } catch (RuntimeException e) {
+            flowerServosReady = false;
+            flowerStatus = "SERVO ERROR - STOP AND CHECK";
+        }
+    }
+
+    private void updateInitCameraIndicator(long now) {
+        boolean stable = alliance != Alliance.NOT_SELECTED && visionStable && latestPose != null
+                && now - latestPose.receiptNs <= VISION_MAX_AGE_NS;
+        if (stable != initCameraCandidate) {
+            initCameraCandidate = stable;
+            initCameraCandidateSinceNs = now;
+        }
+        if (now - initCameraCandidateSinceNs >= INIT_CAMERA_STATUS_DEBOUNCE_NS) {
+            initCameraReady = initCameraCandidate;
+        }
+    }
+
+    // INIT is intentionally simple: no gate adjustment, no gate preview, no
+    // raw rapidly changing vision numbers and no drivetrain/shooter movement.
+    private void runInitSetup() {
+        long nextDisplayNs = 0;
+        gatePushing = false;
+        gate.setPosition(GATE_CLOSED);
         while (!isStarted() && !isStopRequested()) {
-            boolean up = gamepad1.dpad_up || gamepad2.dpad_up;
-            boolean down = gamepad1.dpad_down || gamepad2.dpad_down;
+            long now = System.nanoTime();
 
-            if (up && !previousUp && !down) changeGateTravel(+1);
-            else if (down && !previousDown && !up) changeGateTravel(-1);
-            previousUp = up;
-            previousDown = down;
+            boolean red = gamepad1.dpad_left || gamepad2.dpad_left;
+            boolean blue = gamepad1.dpad_right || gamepad2.dpad_right;
+            Alliance selected = red && !blue ? Alliance.RED
+                    : blue && !red ? Alliance.BLUE : alliance;
+            if (selected != alliance && !calibrationRequested) {
+                alliance = selected;
+                latestPose = null;
+                clearPoseWindow();
+                initCameraReady = false;
+                initCameraCandidate = false;
+                initCameraCandidateSinceNs = now;
+            }
 
-            // Hold Y to preview the distance without running the shooter.
-            gatePushing = gamepad1.y || gamepad2.y;
-            gate.setPosition(gatePushing ? gateOpenPosition() : GATE_CLOSED);
+            readImu(now);
+            updateFlowerJogInInit(now);
+            boolean flowerSettled = lastFlowerJogNs == 0
+                    || now - lastFlowerJogNs >= AIM_SETTLE_NS;
+            updateVision(now, flowerSettled &&
+                    (!imuValid || Math.abs(imuRate) <= AIM_STATIONARY_RATE_DEG_S));
+            updateCalibrationInInit(now);
+            updateInitCameraIndicator(now);
 
-            telemetry.clearAll();
-            telemetry.addLine(color("<b>25879 | GATE SETUP (INIT)</b>", "#55BBFF"));
-            telemetry.addLine("D-pad UP = more travel | DOWN = less travel");
-            telemetry.addLine("Hold Y = preview gate | release Y = close");
-            telemetry.addLine(mono(String.format(
-                    "CLOSED %.3f  OPEN %.3f  TRAVEL %.3f",
-                    GATE_CLOSED, gateOpenPosition(), gateTravel)));
-            telemetry.addLine(mono(String.format(
-                    "DEFAULT OPEN %.3f  (editable in Java)", GATE_DEFAULT_OPEN)));
-            telemetry.addLine("START = use this setting during the match");
-            telemetry.addLine("To reuse next time, edit GATE_DEFAULT_OPEN in Java");
-            telemetry.addLine("No balls in mechanism during first motion test");
-            telemetry.update();
+            // Camera processing and servo jog continue at full loop speed.
+            // The display updates slowly and only shows stable instructions.
+            if (now >= nextDisplayNs) {
+                nextDisplayNs = now + INIT_DISPLAY_PERIOD_NS;
+                telemetry.clearAll();
+                telemetry.addLine(color("<b>25879 | BEFORE START</b>", "#55BBFF"));
+                telemetry.addLine("1. D-pad LEFT = RED | RIGHT = BLUE");
+                telemetry.addLine(color("Alliance: " + (alliance == Alliance.NOT_SELECTED
+                                ? "CHOOSE RED OR BLUE" : alliance.toString()),
+                        alliance == Alliance.RED ? "#FF5964"
+                                : alliance == Alliance.BLUE ? "#55BBFF" : "#FFD166"));
+                telemetry.addLine(String.format(Locale.US,
+                        "2. Measure %.0f in horizontally:", CALIBRATION_DISTANCE_IN));
+                telemetry.addLine("Ball exit to center of HIVE mouth.");
+                telemetry.addLine("Point shooter at mouth center.");
+                telemetry.addLine("3. Hold A for 1 sec; keep robot still.");
+                if (calibrationRequested) {
+                    telemetry.addLine(color("<b>CALIBRATING... WAIT</b>", "#FFD166"));
+                } else if (calibrationSucceeded) {
+                    telemetry.addLine(color("<b>CALIBRATION SAVED FOR THIS RUN</b>", "#51DF99"));
+                    telemetry.addLine("35 in reference set. Ready to START.");
+                } else {
+                    telemetry.addLine(color("Camera: " + (initCameraReady ? "READY"
+                            : "WAIT FOR HIVE"), initCameraReady ? "#51DF99" : "#FFD166"));
+                    telemetry.addLine("CAL: " + calibrationStatus);
+                }
+                telemetry.addLine(color("<b>FLOWERS: UP + / DOWN - (hold to move)</b>", "#55BBFF"));
+                if (flowerServosReady) {
+                    telemetry.addLine(mono(String.format(Locale.US,
+                            "Both %.3f | %s", flowerTestPosition,
+                            flowerCommanded ? "HOLD" : "NOT COMMANDED")));
+                    if (FLOWER2_REVERSED) telemetry.addLine("Left servo mirrored");
+                } else telemetry.addLine(color(flowerStatus, "#FF5964"));
+                telemetry.addLine("Gate closed | START = match");
+                telemetry.update();
+            }
             sleep(40);
         }
         gatePushing = false;
         gate.setPosition(GATE_CLOSED);
-        // Avoid an accidental button edge immediately after START.
+        // Flowers retain the final test command. No match flower controls yet.
+        // Latch existing controls so held INIT buttons do not trigger actions.
         lastUp1 = gamepad1.dpad_up;
         lastUp2 = gamepad2.dpad_up;
         lastDown1 = gamepad1.dpad_down;
@@ -204,6 +510,8 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
         lastA2 = gamepad2.a;
         lastB1 = gamepad1.b;
         lastB2 = gamepad2.b;
+        lastBack1 = gamepad1.back;
+        lastBack2 = gamepad2.back;
     }
 
     private double gateOpenPosition() {
@@ -238,15 +546,16 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
                 || (gamepad2.dpad_up && !lastUp2);
         boolean downPressed = (gamepad1.dpad_down && !lastDown1)
                 || (gamepad2.dpad_down && !lastDown2);
-        // RB switches D-pad UP/DOWN from shooter RPM to gate travel trim.
-        boolean gateTrim = gamepad1.right_bumper || gamepad2.right_bumper;
-        if (upPressed && !down) {
+        // START (front center button) modifies D-pad UP/DOWN for gate trim.
+        boolean gateTrim = gamepad1.start || gamepad2.start;
+        boolean aimingButtonHeld = gamepad1.dpad_right || gamepad2.dpad_right;
+        if (upPressed && !down && !aimingButtonHeld) {
             if (gateTrim) changeGateTravel(+1);
             else {
                 targetRPM = Math.min(MAX_TARGET_RPM, targetRPM + RPM_STEP);
                 resetReadiness();
             }
-        } else if (downPressed && !up) {
+        } else if (downPressed && !up && !aimingButtonHeld) {
             if (gateTrim) changeGateTravel(-1);
             else {
                 targetRPM = Math.max(MIN_TARGET_RPM, targetRPM - RPM_STEP);
@@ -258,11 +567,15 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
         lastDown1 = gamepad1.dpad_down;
         lastDown2 = gamepad2.dpad_down;
 
-        boolean lb = (gamepad1.left_bumper && !lastLB1)
-                || (gamepad2.left_bumper && !lastLB2);
-        if (lb) detailsPage = !detailsPage;
-        lastLB1 = gamepad1.left_bumper;
-        lastLB2 = gamepad2.left_bumper;
+        updateDetailsButton();
+    }
+
+    private void updateDetailsButton() {
+        boolean back = (gamepad1.back && !lastBack1)
+                || (gamepad2.back && !lastBack2);
+        if (back) detailsPage = !detailsPage;
+        lastBack1 = gamepad1.back;
+        lastBack2 = gamepad2.back;
     }
 
     private void updateIntakeCommand(boolean forwardHeld, boolean reverseHeld) {
@@ -289,10 +602,10 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
     }
 
     private void resetReadiness() {
-        gatePushing = false;
-        if (gate != null) gate.setPosition(GATE_CLOSED);
+        // Keep READY logic completely independent of manual gate control.
         rpmInRange = false;
         rpmReady = false;
+        consecutiveReadySamples = 0;
         stableTimer.reset();
     }
 
@@ -315,6 +628,7 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
 
     // Software PI speed control with anti-windup and overspeed coast.
     private void updateShooter() {
+        freshRpmControlSample = false;
         actualRPM = Math.abs(shooter.getVelocity()) * 60.0 / TICKS_PER_MOTOR_REV;
 
         if (shooterOn && !shooterFault && spinupTimer.seconds() > 1.5
@@ -343,17 +657,18 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
         } else {
             filteredRPM += RPM_FILTER_ALPHA * (actualRPM - filteredRPM);
         }
+        freshRpmControlSample = true;
         double error = targetRPM - filteredRPM;
         double feedForward = Range.clip(START_POWER
-                + (targetRPM - DEFAULT_TARGET_RPM) / NOMINAL_FREE_RPM,
+                        + (targetRPM - FEEDFORWARD_REFERENCE_RPM) / NOMINAL_FREE_RPM,
                 0.0, 1.0);
         double upperLimit = Range.clip(START_POWER
-                + spinupTimer.seconds() * STARTUP_POWER_RAMP_PER_S,
+                        + spinupTimer.seconds() * STARTUP_POWER_RAMP_PER_S,
                 START_POWER, 1.0);
 
         if (!overspeedCoasting &&
                 (filteredRPM > targetRPM + OVERSPEED_COAST_RPM
-                 || actualRPM > targetRPM + 220.0)) {
+                        || actualRPM > targetRPM + 220.0)) {
             overspeedCoasting = true;
             integratedPower = Range.clip(
                     Math.min(integratedPower, 0.0) - 0.03,
@@ -387,15 +702,49 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
     }
 
     private void updateShooterStatus() {
-        if (!shooterOn || shooterFault || targetRPM <= 0) {
+        if (!shooterOn || shooterFault || targetRPM <= 0
+                || !filterInitialized || overspeedCoasting
+                || !finite(actualRPM) || !finite(filteredRPM)) {
             resetReadiness();
             return;
         }
-        boolean inBandNow = Math.abs(filteredRPM - targetRPM) <= RPM_READY_BAND
-                && Math.abs(actualRPM - targetRPM) <= RPM_RAW_BAND;
-        if (inBandNow && !rpmInRange) stableTimer.reset();
-        rpmInRange = inBandNow;
-        rpmReady = inBandNow && stableTimer.milliseconds() >= RPM_READY_TIME_MS;
+        double filteredError = Math.abs(filteredRPM - targetRPM);
+        double rawError = Math.abs(actualRPM - targetRPM);
+        if (rpmReady) {
+            if (filteredError > RPM_READY_EXIT_BAND || rawError > RPM_RAW_EXIT_BAND) {
+                resetReadiness();
+            }
+            return;
+        }
+        // Enter READY only on new controller samples; don't count duplicated reads.
+        if (!freshRpmControlSample) return;
+        boolean inBandNow = filteredError <= RPM_READY_BAND && rawError <= RPM_RAW_BAND;
+        if (!inBandNow) {
+            resetReadiness();
+            return;
+        }
+        if (!rpmInRange) stableTimer.reset();
+        rpmInRange = true;
+        consecutiveReadySamples++;
+        rpmReady = consecutiveReadySamples >= 4
+                && stableTimer.milliseconds() >= RPM_READY_TIME_MS;
+    }
+
+    private String rpmWaitReason() {
+        if (!shooterOn) return "OFF";
+        if (shooterFault) return "ENCODER / SPIN FAULT";
+        if (targetRPM <= 0) return "TARGET 0";
+        if (overspeedCoasting) return "OVERSPEED - COAST";
+        if (!filterInitialized) return "WAITING FOR FIRST RPM SAMPLE";
+        if (!finite(actualRPM) || !finite(filteredRPM)) return "INVALID RPM";
+        if (rpmReady) return "READY";
+        if (Math.abs(filteredRPM - targetRPM) > RPM_READY_BAND) {
+            return filteredRPM < targetRPM ? "BELOW TARGET" : "ABOVE TARGET";
+        }
+        if (Math.abs(actualRPM - targetRPM) > RPM_RAW_BAND) return "RAW RPM OUTSIDE BAND";
+        if (rpmInRange) return String.format(Locale.US, "STABILIZING %.0f/%.0f ms",
+                stableTimer.milliseconds(), RPM_READY_TIME_MS);
+        return "WAITING FOR RPM";
     }
 
     private void updateIntakeAndServos() {
@@ -436,11 +785,297 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
         if (Math.abs(forward) < DRIVE_DEADBAND) forward = 0;
         if (Math.abs(strafe) < DRIVE_DEADBAND) strafe = 0;
         if (Math.abs(turn) < DRIVE_DEADBAND) turn = 0;
-        precisionDrive = gamepad1.left_trigger > 0.1 || gamepad2.left_trigger > 0.1;
-        precisionTurn = gamepad1.right_trigger > 0.1 || gamepad2.right_trigger > 0.1;
-        applyDrive(forward, strafe, turn);
+        // Front-facing stick buttons replace rear triggers.
+        precisionDrive = gamepad1.left_stick_button || gamepad2.left_stick_button;
+        precisionTurn = gamepad1.right_stick_button || gamepad2.right_stick_button;
+
+        long now = System.nanoTime();
+        readImu(now);
+        boolean movingManually = p1 > DRIVE_DEADBAND || p2 > DRIVE_DEADBAND;
+        boolean aimHeld = gamepad1.dpad_right || gamepad2.dpad_right;
+        if (movingManually) lastManualMotionNs = now;
+
+        if (!aimHeld) {
+            if (aimWasHeld || aimPhase != AimPhase.IDLE) cancelAim(now);
+            aimNeedsRelease = false;
+            aimWasHeld = false;
+            aimPhase = AimPhase.IDLE;
+            aimStatus = "MANUAL";
+            lockedHive = null;
+        } else if (movingManually || gatePushing) {
+            aimNeedsRelease = true;
+            cancelAim(now);
+            aimStatus = movingManually ? "MANUAL OVERRIDE" : "GATE HELD";
+        }
+
+        boolean autoActive = aimHeld && !aimNeedsRelease;
+        if (autoActive && !aimWasHeld) {
+            aimWasHeld = true;
+            aimPhase = AimPhase.ACQUIRE;
+            aimSessionStartNs = now;
+            aimSteps = 0;
+            cameraCorrections = 0;
+            firstPlanDirection = 0;
+            lockedHive = null;
+        }
+
+        boolean cameraStationary = !movingManually
+                && aimPhase != AimPhase.TURN_STEP
+                && aimPhase != AimPhase.STEP_SETTLE
+                && now >= settleEndNs && now - lastManualMotionNs >= AIM_SETTLE_NS
+                && (!imuValid || Math.abs(imuRate) <= AIM_STATIONARY_RATE_DEG_S);
+        updateVision(now, cameraStationary);
+
+        if (!autoActive) {
+            applyDrive(forward, strafe, turn);
+            return;
+        }
+
+        precisionDrive = false;
+        precisionTurn = false;
+        if (alliance == Alliance.NOT_SELECTED) {
+            failAim("SELECT ALLIANCE IN INIT", now);
+            return;
+        }
+        if (!imuValid || now - imuReadNs > IMU_MAX_AGE_NS) {
+            failAim("IMU UNAVAILABLE", now);
+            return;
+        }
+        if (aimPhase == AimPhase.DONE || aimPhase == AimPhase.FAILED) {
+            if (aimPhase == AimPhase.DONE) {
+                // Report changed/lost vision, but remain stopped until release.
+                aimStatus = visionStable && latestPose != null
+                        && lockedHive != null && lockedHive.equals(latestPose.name)
+                        && Math.abs(stableBearing) <= AIM_DEADBAND_DEG
+                        ? "ALIGNED" : "ALIGNMENT UNVERIFIED - RELEASE";
+            }
+            applyDrive(0, 0, 0);
+            return; // no camera chasing/reversing after a decision
+        }
+        if (now - aimSessionStartNs > AIM_SESSION_TIMEOUT_NS) {
+            failAim("AIM TIMEOUT - RELEASE", now);
+            return;
+        }
+
+        switch (aimPhase) {
+            case TURN_STEP:
+                // Once a step starts, the CAMERA DOES NOT steer it. The IMU
+                // controls the short fixed heading change even if vision jitters.
+                runImuStep(now);
+                return;
+            case STEP_SETTLE:
+                applyDrive(0, 0, 0);
+                if (now < settleEndNs || Math.abs(imuRate) > AIM_STATIONARY_RATE_DEG_S) return;
+                double remain = headingDelta(planTargetYaw, imuYaw);
+                if (Math.abs(remain) <= AIM_IMU_TOLERANCE_DEG
+                        || Math.signum(remain) != planDirection) {
+                    // Stop on overshoot; never reverse to chase the IMU target.
+                    aimPhase = AimPhase.VALIDATE;
+                    clearPoseWindow();
+                    aimStatus = "CAMERA VALIDATING";
+                    return;
+                }
+                // Do not start additional steps if the original target was lost.
+                if (latestPose == null || !lockedHive.equals(latestPose.name)
+                        || now - latestPose.receiptNs > VISION_MAX_AGE_NS) {
+                    aimStatus = "TARGET LOST - WAITING";
+                    return;
+                }
+                startImuStep(now);
+                return;
+            case ACQUIRE:
+            case VALIDATE:
+                applyDrive(0, 0, 0);
+                if (!cameraStationary || !visionStable || latestPose == null
+                        || now - latestPose.receiptNs > VISION_MAX_AGE_NS) {
+                    aimStatus = aimPhase == AimPhase.ACQUIRE
+                            ? "WAIT STABLE HIVE" : "CAMERA VALIDATING";
+                    return;
+                }
+                if (lockedHive == null) lockedHive = latestPose.name;
+                if (!lockedHive.equals(latestPose.name)) {
+                    failAim("HIVE CHANGED - RELEASE", now);
+                    return;
+                }
+                double residual = stableBearing;
+                if (Math.abs(residual) <= AIM_DEADBAND_DEG) {
+                    aimPhase = AimPhase.DONE;
+                    aimStatus = "ALIGNED";
+                    return;
+                }
+                if (aimPhase == AimPhase.ACQUIRE) {
+                    if (Math.abs(residual) > AIM_MAX_PLAN_DEG) {
+                        failAim("TURN CLOSER MANUALLY", now);
+                        return;
+                    }
+                    firstPlanYaw = imuYaw;
+                    firstPlanDirection = Math.signum(residual);
+                    enableAimBrake();
+                    beginImuPlan(residual, now);
+                    return;
+                }
+                // Validation: permit ONE small same-direction correction only.
+                // Opposite direction or a large disagreement means bad vision,
+                // uncertain calibration, or overshoot. Stop instead of bouncing.
+                if (cameraCorrections >= AIM_MAX_CAMERA_CORRECTIONS
+                        || Math.signum(residual) != firstPlanDirection
+                        || Math.abs(residual) > AIM_MAX_VALIDATION_RESIDUAL_DEG) {
+                    failAim("VERIFY AIM - RELEASE", now);
+                    return;
+                }
+                cameraCorrections++;
+                beginImuPlan(Math.copySign(Math.min(Math.abs(residual),
+                        AIM_MAX_FINAL_CORRECTION_DEG), residual), now);
+                return;
+            default:
+                applyDrive(0, 0, 0);
+        }
     }
 
+    // Signed shortest heading difference, in degrees. Handles +180/-180 wrap.
+    private static double headingDelta(double target, double current) {
+        return Math.IEEEremainder(target - current, 360.0);
+    }
+
+    private void beginImuPlan(double cameraBearing, long now) {
+        planOriginYaw = imuYaw;
+        planTargetYaw = Math.IEEEremainder(planOriginYaw + cameraBearing, 360.0);
+        planDirection = Math.signum(cameraBearing);
+        startImuStep(now);
+    }
+
+    private void startImuStep(long now) {
+        if (aimSteps >= AIM_MAX_STEPS) {
+            failAim("STEP LIMIT - RELEASE", now);
+            return;
+        }
+        double remain = headingDelta(planTargetYaw, imuYaw);
+        if (Math.abs(remain) <= AIM_IMU_TOLERANCE_DEG
+                || Math.signum(remain) != planDirection) {
+            aimPhase = AimPhase.VALIDATE;
+            clearPoseWindow();
+            applyDrive(0, 0, 0);
+            return;
+        }
+        stepOriginYaw = imuYaw;
+        stepDirection = Math.signum(remain);
+        stepTargetYaw = Math.IEEEremainder(imuYaw + Math.copySign(
+                Math.min(Math.abs(remain), AIM_MAX_STEP_DEG), remain), 360.0);
+        stepStartNs = now;
+        aimSteps++;
+        aimPhase = AimPhase.TURN_STEP;
+        clearPoseWindow();
+        runImuStep(now);
+    }
+
+    private void runImuStep(long now) {
+        double remaining = stepDirection * headingDelta(stepTargetYaw, imuYaw);
+        double progress = stepDirection * headingDelta(imuYaw, stepOriginYaw);
+        double alongRate = stepDirection * imuRate;
+        if (progress < -0.8) {
+            failAim("IMU WRONG DIRECTION", now);
+            return;
+        }
+        if (now - stepStartNs > AIM_STEP_TIMEOUT_NS) {
+            failAim("IMU STEP TIMEOUT", now);
+            return;
+        }
+        // Predict stopping distance so that inertia cannot easily carry the
+        // drivetrain past the step target. Never command a reverse correction.
+        double stopLead = Math.min(1.4, Math.max(0, alongRate) * AIM_COAST_LEAD_S);
+        if (remaining <= AIM_IMU_TOLERANCE_DEG + stopLead) {
+            applyDrive(0, 0, 0);
+            aimPhase = AimPhase.STEP_SETTLE;
+            settleEndNs = now + AIM_SETTLE_NS;
+            clearPoseWindow();
+            aimStatus = "IMU SETTLING";
+            return;
+        }
+        double power = Range.clip(AIM_KP * remaining - AIM_KD * Math.max(0, alongRate),
+                AIM_MIN_POWER, AIM_MAX_POWER);
+        aimStatus = String.format(Locale.US, "IMU %s %.1f deg",
+                stepDirection > 0 ? "LEFT" : "RIGHT", Math.abs(headingDelta(planTargetYaw, imuYaw)));
+        applyDrive(0, 0, AIM_TURN_SIGN * stepDirection * power);
+    }
+
+    private void cancelAim(long now) {
+        applyDrive(0, 0, 0);
+        restoreDriveZeroBehavior();
+        settleEndNs = now + AIM_SETTLE_NS;
+        clearPoseWindow();
+        aimPhase = AimPhase.IDLE;
+    }
+
+    private void failAim(String reason, long now) {
+        applyDrive(0, 0, 0);
+        restoreDriveZeroBehavior();
+        settleEndNs = now + AIM_SETTLE_NS;
+        clearPoseWindow();
+        aimPhase = AimPhase.FAILED;
+        aimStatus = reason;
+    }
+
+    private DcMotor[] driveMotors() {
+        return new DcMotor[]{frontLeft, backLeft, frontRight, backRight};
+    }
+
+    private void enableAimBrake() {
+        if (aimBrakeEnabled) return;
+        DcMotor[] motors = driveMotors();
+        previousDriveZero = new DcMotor.ZeroPowerBehavior[motors.length];
+        for (int i = 0; i < motors.length; i++) previousDriveZero[i] = motors[i].getZeroPowerBehavior();
+        aimBrakeEnabled = true;
+        for (DcMotor motor : motors) motor.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.BRAKE);
+    }
+
+    private void restoreDriveZeroBehavior() {
+        if (!aimBrakeEnabled) return;
+        DcMotor[] motors = driveMotors();
+        for (int i = 0; i < motors.length; i++) {
+            if (previousDriveZero[i] == DcMotor.ZeroPowerBehavior.BRAKE
+                    || previousDriveZero[i] == DcMotor.ZeroPowerBehavior.FLOAT) {
+                motors[i].setZeroPowerBehavior(previousDriveZero[i]);
+            }
+        }
+        aimBrakeEnabled = false;
+    }
+
+    private void initializeImu() {
+        try {
+            try { imu = hardwareMap.get(IMU.class, IMU_NAME); }
+            catch (RuntimeException e) {
+                List<IMU> imus = hardwareMap.getAll(IMU.class);
+                if (imus.size() == 1) imu = imus.get(0);
+                else { imuStatus = "CONFIGURE IMU AS imu"; return; }
+            }
+            imuInitialized = imu.initialize(new IMU.Parameters(
+                    new RevHubOrientationOnRobot(IMU_LOGO, IMU_USB)));
+            imuStatus = imuInitialized ? "INITIALIZED" : "INITIALIZATION FAILED";
+        } catch (RuntimeException e) {
+            imuInitialized = false;
+            imuStatus = "IMU INIT ERROR";
+        }
+    }
+
+    private void readImu(long now) {
+        if (!imuInitialized || imu == null) { imuValid = false; return; }
+        if (now - lastImuAttemptNs < IMU_READ_PERIOD_NS) return;
+        lastImuAttemptNs = now;
+        try {
+            double yaw = imu.getRobotYawPitchRollAngles().getYaw(AngleUnit.DEGREES);
+            double rate = imu.getRobotAngularVelocity(AngleUnit.DEGREES).zRotationRate;
+            imuValid = finite(yaw) && finite(rate) && Math.abs(rate) < 500.0;
+            if (imuValid) {
+                imuYaw = yaw;
+                imuRate = rate;
+                imuReadNs = now;
+                imuStatus = "OK";
+            } else imuStatus = "INVALID IMU DATA";
+        } catch (RuntimeException e) {
+            imuValid = false;
+            imuStatus = "IMU READ ERROR";
+        }
+    }
 
     private void applyDrive(double forward, double strafe, double turn) {
         double ds = precisionDrive ? PRECISION_SPEED : NORMAL_SPEED;
@@ -457,86 +1092,440 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
         backRight.setPower(br / max);
     }
 
+    // Camera failure never prevents manual TeleOp.
+    private void initializeVision() {
+        try {
+            List<WebcamName> webcams = hardwareMap.getAll(WebcamName.class);
+            if (webcams.isEmpty()) {
+                cameraStatus = "NO WEBCAM CONFIGURED";
+                return;
+            }
+            aprilTags = new AprilTagProcessor.Builder()
+                    .setTagLibrary(AprilTagGameDatabase.getCurrentGameTagLibrary())
+                    .setOutputUnits(DistanceUnit.INCH, AngleUnit.DEGREES)
+                    .setDrawTagOutline(true)
+                    .setDrawTagID(true)
+                    .build();
+            aprilTags.setDecimation(1);
+            // C270 built-in lens calibration is 640x480. Do not use 720p
+            // with these calibration values or force a different model's intrinsics.
+            visionPortal = new VisionPortal.Builder()
+                    .setCamera(webcams.get(0))
+                    .setCameraResolution(new Size(640, 480))
+                    .addProcessor(aprilTags)
+                    .enableLiveView(false)
+                    .build();
+            cameraStatus = "OPENING";
+        } catch (RuntimeException e) {
+            cameraStatus = "CAMERA INIT FAILED: " + e.getClass().getSimpleName();
+            aprilTags = null;
+        }
+    }
+
+    private static boolean finite(double value) {
+        return !Double.isNaN(value) && !Double.isInfinite(value);
+    }
+
+    private void clearPoseWindow() {
+        poseWindow.clear();
+        visionStable = false;
+        visionInliers = 0;
+    }
+
+    private boolean allianceMatches(String name) {
+        if (alliance == Alliance.NOT_SELECTED) return true; // preview only
+        String upper = name.toUpperCase(Locale.US);
+        return alliance == Alliance.RED ? upper.startsWith("R") : upper.startsWith("B");
+    }
+
+    private HivePose convertCluster(AprilTagDetection detection, long now) {
+        if (!(detection instanceof AprilTagClusterDetection) || detection.ftcPose == null) return null;
+        AprilTagClusterDetection cluster = (AprilTagClusterDetection) detection;
+        if (cluster.metadata == null || cluster.metadata.name == null) return null;
+        String name = cluster.metadata.name;
+        if (!allianceMatches(name)) return null;
+        if (lockedHive != null && !lockedHive.equals(name)) return null;
+        double x = detection.ftcPose.x;
+        double y = detection.ftcPose.y;
+        double z = detection.ftcPose.z;
+        double roll = detection.ftcPose.roll;
+        double camBearing = detection.ftcPose.bearing;
+        // Upright scoring cells only; extra margin near +/-90 deg.
+        if (!finite(x) || !finite(y) || !finite(z) || !finite(roll)
+                || !finite(camBearing) || y <= 0 || Math.abs(roll) >= 80.0) return null;
+
+        // Convert camera coordinates to level robot coordinates (right, forward, up).
+        // Camera pitch is positive looking up, yaw positive looking left.
+        double pitch = Math.toRadians(CAMERA_PITCH_UP_DEG);
+        double yaw = Math.toRadians(calibratedCameraYawDeg);
+        double levelY = y * Math.cos(pitch) - z * Math.sin(pitch);
+        double levelZ = y * Math.sin(pitch) + z * Math.cos(pitch);
+        double robotX = calibratedRangeScale * (x * Math.cos(yaw) - levelY * Math.sin(yaw));
+        double robotY = calibratedRangeScale * (x * Math.sin(yaw) + levelY * Math.cos(yaw));
+        double shooterX = robotX - SHOOTER_OFFSET_RIGHT_IN;
+        double shooterY = robotY - SHOOTER_OFFSET_FORWARD_IN;
+        double distance = Math.hypot(shooterX, shooterY);
+        double bearing = Math.toDegrees(Math.atan2(-shooterX, shooterY));
+        // Only aim forward and within a sane on-field operating range.
+        if (!finite(distance) || !finite(bearing) || shooterY <= 0
+                || distance < 12 || distance > 144) return null;
+        return new HivePose(name, cluster.percentClusterFound,
+                Math.hypot(x, y), camBearing, distance, bearing, roll, now,
+                x, y, z, detection.ftcPose.elevation,
+                detection.ftcPose.pitch, detection.ftcPose.yaw,
+                Math.hypot(robotX, robotY), levelZ, x, levelY, shooterX, shooterY);
+    }
+
+    private void updateVision(long now, boolean collectStationary) {
+        if (!collectStationary) clearPoseWindow();
+        if (visionPortal == null || aprilTags == null) {
+            visibleDetections = new ArrayList<>();
+            latestPose = null;
+            clearPoseWindow();
+            return;
+        }
+        try {
+            VisionPortal.CameraState state = visionPortal.getCameraState();
+            cameraStatus = state.toString();
+            if (state != VisionPortal.CameraState.STREAMING) {
+                visibleDetections = new ArrayList<>();
+                latestPose = null;
+                clearPoseWindow();
+                cameraFps = 0;
+                return;
+            }
+            // null = no new processed frame; empty = new frame without a target.
+            List<AprilTagDetection> fresh = aprilTags.getFreshDetections();
+            if (fresh == null) {
+                if (now - visibleFrameNs > VISION_MAX_AGE_NS && !visibleDetections.isEmpty()) {
+                    visibleDetections = new ArrayList<>();
+                }
+                if (latestPose == null || now - latestPose.receiptNs > VISION_MAX_AGE_NS) {
+                    latestPose = null;
+                    clearPoseWindow();
+                }
+                return;
+            }
+            visibleDetections = fresh;
+            visibleFrameNs = now;
+            HivePose best = null;
+            for (AprilTagDetection detection : fresh) {
+                HivePose pose = convertCluster(detection, now);
+                if (pose == null) continue;
+                // Retain the same target if it is still visible; otherwise favor
+                // a centered target with sufficient visibility, without hopping.
+                if (latestPose != null && pose.name.equals(latestPose.name)) {
+                    best = pose;
+                    break;
+                }
+                if (best == null || pose.visibility > best.visibility
+                        || (pose.visibility == best.visibility
+                        && Math.abs(pose.shooterBearing) < Math.abs(best.shooterBearing))) {
+                    best = pose;
+                }
+            }
+            if (best == null) {
+                latestPose = null;
+                clearPoseWindow();
+                return;
+            }
+            if (latestPose == null || !best.name.equals(latestPose.name)) clearPoseWindow();
+            latestPose = best;
+            if (!collectStationary) return;
+            poseWindow.add(best);
+            while (poseWindow.size() > VISION_WINDOW
+                    || now - poseWindow.get(0).receiptNs > VISION_WINDOW_AGE_NS) {
+                poseWindow.remove(0);
+                if (poseWindow.isEmpty()) break;
+            }
+            evaluatePoseWindow();
+        } catch (RuntimeException e) {
+            visibleDetections = new ArrayList<>();
+            latestPose = null;
+            clearPoseWindow();
+            cameraStatus = "VISION ERROR: " + e.getClass().getSimpleName();
+        }
+    }
+
+    private double median(double[] values) {
+        Arrays.sort(values);
+        int middle = values.length / 2;
+        return values.length % 2 == 0 ? (values[middle - 1] + values[middle]) / 2.0
+                : values[middle];
+    }
+
+    private void evaluatePoseWindow() {
+        visionStable = false;
+        visionInliers = 0;
+        int n = poseWindow.size();
+        if (n < VISION_WINDOW) return;
+        double[] ranges = new double[n], bearings = new double[n], heights = new double[n];
+        for (int i = 0; i < n; i++) {
+            HivePose p = poseWindow.get(i);
+            ranges[i] = p.shooterDistance;
+            bearings[i] = p.shooterBearing;
+            heights[i] = p.targetHeightAboveLens;
+        }
+        double md = median(ranges), mb = median(bearings), mh = median(heights);
+        double minD = Double.POSITIVE_INFINITY, maxD = Double.NEGATIVE_INFINITY;
+        double minB = Double.POSITIVE_INFINITY, maxB = Double.NEGATIVE_INFINITY;
+        double minH = Double.POSITIVE_INFINITY, maxH = Double.NEGATIVE_INFINITY;
+        List<HivePose> inliers = new ArrayList<>();
+        boolean latestInlier = false;
+        for (int i = 0; i < n; i++) {
+            HivePose p = poseWindow.get(i);
+            if (Math.abs(p.shooterDistance - md) <= RANGE_SPREAD_IN
+                    && Math.abs(p.shooterBearing - mb) <= BEARING_SPREAD_DEG
+                    && Math.abs(p.targetHeightAboveLens - mh) <= HEIGHT_SPREAD_IN) {
+                inliers.add(p);
+                minD = Math.min(minD, p.shooterDistance);
+                maxD = Math.max(maxD, p.shooterDistance);
+                minB = Math.min(minB, p.shooterBearing);
+                maxB = Math.max(maxB, p.shooterBearing);
+                minH = Math.min(minH, p.targetHeightAboveLens);
+                maxH = Math.max(maxH, p.targetHeightAboveLens);
+                if (i == n - 1) latestInlier = true;
+            }
+        }
+        visionInliers = inliers.size();
+        visionStable = visionInliers >= VISION_MIN_INLIERS && latestInlier
+                && maxD - minD <= RANGE_SPREAD_IN && maxB - minB <= BEARING_SPREAD_DEG
+                && maxH - minH <= HEIGHT_SPREAD_IN;
+        if (!visionStable) return;
+
+        // Filter Cartesian components together; calculate angle and range from
+        // the same filtered vector. No independent, contradictory outputs.
+        double[] xs = new double[visionInliers], ys = new double[visionInliers];
+        double[] rawXs = new double[visionInliers], rawYs = new double[visionInliers];
+        double[] zs = new double[visionInliers], slants = new double[visionInliers];
+        for (int i = 0; i < visionInliers; i++) {
+            HivePose p = inliers.get(i);
+            xs[i] = p.shooterX; ys[i] = p.shooterY;
+            rawXs[i] = p.rawLevelX; rawYs[i] = p.rawLevelY;
+            zs[i] = p.targetHeightAboveLens; slants[i] = p.cameraDistance3D;
+        }
+        stableX = median(xs); stableY = median(ys);
+        stableDistance = Math.hypot(stableX, stableY);
+        stableBearing = Math.toDegrees(Math.atan2(-stableX, stableY));
+        stableRawLevelX = median(rawXs); stableRawLevelY = median(rawYs);
+        stableGround = Math.hypot(stableX + SHOOTER_OFFSET_RIGHT_IN,
+                stableY + SHOOTER_OFFSET_FORWARD_IN);
+        stableHeight = median(zs); stableSlant = median(slants);
+    }
+
+    private void updateCalibrationInInit(long now) {
+        // Hold A for one second to queue calibration. Driver can release A and
+        // read the result; capture waits up to six seconds for a stable target.
+        boolean held = gamepad1.a || gamepad2.a;
+        if (!held) {
+            calibrationHoldStartNs = 0;
+            calibrationConsumed = false;
+        } else if (!calibrationConsumed && !calibrationRequested) {
+            if (calibrationHoldStartNs == 0) calibrationHoldStartNs = now;
+            if (now - calibrationHoldStartNs >= CALIBRATION_HOLD_NS) {
+                calibrationConsumed = true;
+                if (alliance == Alliance.NOT_SELECTED) {
+                    calibrationStatus = "FIRST CHOOSE RED OR BLUE";
+                    calibrationSucceeded = false;
+                    return;
+                }
+                calibrationRequested = true;
+                calibrationSucceeded = false;
+                calibrationDeadlineNs = now + CALIBRATION_CAPTURE_TIMEOUT_NS;
+                calibrationStatus = "CALIBRATING - WAIT";
+                // Only use new stationary frames after the request.
+                latestPose = null;
+                clearPoseWindow();
+                return;
+            }
+        }
+        if (!calibrationRequested) return;
+        if (now >= calibrationDeadlineNs) {
+            calibrationRequested = false;
+            calibrationStatus = "NO STABLE HIVE - TRY A AGAIN";
+            return;
+        }
+
+        boolean flowerSettled = lastFlowerJogNs == 0
+                || now - lastFlowerJogNs >= AIM_SETTLE_NS;
+        if (!visionStable || latestPose == null || !flowerSettled
+                || now - latestPose.receiptNs > VISION_MAX_AGE_NS
+                || (imuValid && Math.abs(imuRate) > AIM_STATIONARY_RATE_DEG_S)) return;
+
+        // The center of the launch line is the physical measuring origin.
+        // Expected camera-to-HIVE vector includes both measured offsets.
+        double expectedX = SHOOTER_OFFSET_RIGHT_IN;
+        double expectedY = CALIBRATION_DISTANCE_IN + SHOOTER_OFFSET_FORWARD_IN;
+        double measured = Math.hypot(stableRawLevelX, stableRawLevelY);
+        double scale = Math.hypot(expectedX, expectedY) / measured;
+        double expectedBearing = Math.toDegrees(Math.atan2(-expectedX, expectedY));
+        double observedBearing = Math.toDegrees(Math.atan2(-stableRawLevelX, stableRawLevelY));
+        double trim = headingDelta(expectedBearing, observedBearing);
+        calibrationRequested = false;
+        if (!finite(scale) || scale < 0.75 || scale > 1.30 || Math.abs(trim) > 15.0) {
+            calibrationStatus = "CHECK 35 IN / CENTER - TRY A AGAIN";
+            return;
+        }
+        calibratedRangeScale = scale;
+        calibratedCameraYawDeg = trim;
+        calibrationSucceeded = true;
+        calibrationStatus = String.format(Locale.US,
+                "%.0f in | scale %.3f | yaw %+.2f",
+                CALIBRATION_DISTANCE_IN, scale, trim);
+        latestPose = null;
+        clearPoseWindow();
+    }
+
+    // Positive FTC bearing means LEFT; negative means RIGHT. The camera angle
+    // is raw; the shooter angle accounts for lens-to-ball-release offsets.
+    private String bearingDirection(double angle, double deadband) {
+        if (!finite(angle)) return "UNKNOWN";
+        if (Math.abs(angle) <= deadband) return "CENTER";
+        return angle > 0 ? "LEFT" : "RIGHT";
+    }
+
+    private String movementGuide(double inches, double deadband,
+                                 String positive, String negative, String ok) {
+        if (!finite(inches)) return "--";
+        if (Math.abs(inches) <= deadband) return ok;
+        return String.format(Locale.US, "%s %.1f in",
+                inches > 0 ? positive : negative, Math.abs(inches));
+    }
+
+    private void addVisionTelemetry(boolean details) {
+        // FPS read only on dashboard updates, not on each drivetrain iteration.
+        if (visionPortal != null) {
+            try { cameraFps = visionPortal.getFps(); }
+            catch (RuntimeException ignored) { cameraFps = 0; }
+        }
+        if (latestPose == null) {
+            telemetry.addLine(color("HIVE: NO VALID TARGET", "#FFD166"));
+        } else {
+            telemetry.addLine(color("HIVE: " + latestPose.name + " | " + latestPose.visibility
+                            + "% | " + (visionStable ? "STABLE EST" : "UNSTABLE"),
+                    visionStable ? "#51DF99" : "#FFD166"));
+            if (visionStable) {
+                telemetry.addLine(mono(String.format(Locale.US,
+                        "CAM 3D %.1f | GROUND %.1f in", stableSlant, stableGround)));
+                String turn = Math.abs(stableBearing) <= AIM_DEADBAND_DEG ? "AIM CENTER"
+                        : String.format(Locale.US, "TURN %s %.1f deg",
+                        stableBearing > 0 ? "LEFT" : "RIGHT", Math.abs(stableBearing));
+                telemetry.addLine(mono(String.format(Locale.US, "SHOT EST %.1f in | %s",
+                        stableDistance, turn)));
+                String side = movementGuide(stableX, STRAFE_GUIDE_DEADBAND_IN,
+                        "RIGHT", "LEFT", "SIDE OK");
+                String range = movementGuide(stableY - DESIRED_SHOT_DISTANCE_IN,
+                        RANGE_GUIDE_DEADBAND_IN, "FWD", "BACK", "RANGE OK");
+                telemetry.addLine(color(mono(side + " | " + range), "#51DF99"));
+            } else {
+                telemetry.addLine("Range / movement: WAIT STABLE");
+            }
+            if (details) {
+                telemetry.addLine(mono(String.format(Locale.US,
+                        "RAW CAM XYZ %+.1f / %+.1f / %+.1f in",
+                        latestPose.cameraX, latestPose.cameraY, latestPose.cameraZ)));
+                telemetry.addLine(mono(String.format(Locale.US,
+                        "RAW 3D %.1f | corrected ground %.1f",
+                        latestPose.cameraDistance3D, latestPose.cameraGroundDistance)));
+                telemetry.addLine(mono(String.format(Locale.US,
+                        "Raw HIVE above lens %.1f | cam pitch %.1f",
+                        latestPose.targetHeightAboveLens, CAMERA_PITCH_UP_DEG)));
+                telemetry.addLine(mono(String.format(Locale.US,
+                        "RAW shot XY %+.1f / %.1f in | bearing %+.1f",
+                        latestPose.shooterX, latestPose.shooterY, latestPose.shooterBearing)));
+                telemetry.addLine(mono(String.format(Locale.US,
+                        "Tag yaw %+.1f | pitch %+.1f | roll %+.1f",
+                        latestPose.yaw, latestPose.pitch, latestPose.roll)));
+                if (visionStable) telemetry.addLine(mono(String.format(Locale.US,
+                        "Filtered shot X %+.1f / Y %.1f | HIVE height %.1f",
+                        stableX, stableY, stableHeight)));
+            }
+        }
+        if (details) {
+            telemetry.addLine(mono(String.format(Locale.US, "CAL scale %.3f | yaw %+.2f deg",
+                    calibratedRangeScale, calibratedCameraYawDeg)));
+            telemetry.addLine(imuValid ? mono(String.format(Locale.US,
+                    "IMU yaw %+.1f | rate %+.1f deg/s", imuYaw, imuRate)) : "IMU: " + imuStatus);
+            if (aimWasHeld && aimSteps > 0) {
+                telemetry.addLine(mono(String.format(Locale.US,
+                        "IMU origin %.1f | target %.1f | step %.1f",
+                        firstPlanYaw, planTargetYaw, stepTargetYaw)));
+            }
+        }
+        if (details) {
+            telemetry.addLine(mono(String.format(Locale.US,
+                    "Camera %.1f FPS | fresh frames %d/%d | inliers %d",
+                    cameraFps, poseWindow.size(), VISION_WINDOW, visionInliers)));
+            telemetry.addLine("Bearing: + LEFT | - RIGHT; visibility = tags found");
+            int clusters = 0;
+            if (System.nanoTime() - visibleFrameNs <= VISION_MAX_AGE_NS) {
+                for (AprilTagDetection detection : visibleDetections) {
+                    if (!(detection instanceof AprilTagClusterDetection)) continue;
+                    AprilTagClusterDetection cluster = (AprilTagClusterDetection) detection;
+                    if (cluster.metadata == null || cluster.metadata.name == null) continue;
+                    clusters++;
+                    String name = cluster.metadata.name;
+                    if (detection.ftcPose == null) {
+                        telemetry.addLine(name + " | NO POSE");
+                        continue;
+                    }
+                    double roll = detection.ftcPose.roll;
+                    String orientation = !finite(roll) ? "UNKNOWN"
+                            : Math.abs(roll) < 80 ? "UPRIGHT"
+                              : Math.abs(roll) >= 90 ? "INVERTED" : "TILTED";
+                    telemetry.addLine(mono(String.format(Locale.US,
+                            "%s %d%% | %s | %+.1f deg%s",
+                            name, cluster.percentClusterFound, orientation,
+                            detection.ftcPose.bearing,
+                            allianceMatches(name) ? "" : " OTHER ALLIANCE")));
+                }
+            }
+            if (clusters == 0) telemetry.addLine("No HIVE clusters in current frame");
+        }
+        if (!isStarted()) return;
+        telemetry.addLine(color("AIM: " + aimStatus + (imuValid ? "" : " | NO IMU"),
+                aimStatus.equals("ALIGNED") ? "#51DF99" : "#55BBFF"));
+    }
+
     @SuppressLint("DefaultLocale")
     private void updateDashboard() {
         if (screenTimer.milliseconds() < 200) return;
         screenTimer.reset();
         double volts = readBatteryVoltage();
-        double amps = readShooterAmps();
-        double rpmError = actualRPM - targetRPM;
-        String state = !shooterOn ? "OFF" : shooterFault ? "ENCODER / SPIN FAULT"
-                : overspeedCoasting ? "OVERSPEED - COAST"
-                : rpmReady ? "READY"
-                : shooterPower >= 0.99 && filteredRPM < targetRPM - RPM_READY_BAND
-                  ? "MAX POWER / LOW RPM" : "SPINNING UP / ADJUSTING";
-        String stateColor = !shooterOn ? "#9BA9BB" : shooterFault ? "#FF5964"
-                : rpmReady ? "#51DF99" : "#FFD166";
+        double amps = detailsPage ? readShooterAmps() : Double.NaN;
+        String reason = rpmWaitReason();
+        String stateColor = rpmReady ? "#51DF99"
+                : shooterFault ? "#FF5964" : shooterOn ? "#FFD166" : "#9BA9BB";
         String batteryState = Double.isNaN(volts) ? "N/A"
                 : volts < CRITICAL_BATTERY_V ? "CRITICAL"
-                : volts < LOW_BATTERY_V ? "LOW" : "OK";
+                  : volts < LOW_BATTERY_V ? "LOW" : "OK";
         String batteryColor = Double.isNaN(volts) ? "#9BA9BB"
                 : volts < CRITICAL_BATTERY_V ? "#FF5964"
-                : volts < LOW_BATTERY_V ? "#FFD166" : "#51DF99";
+                  : volts < LOW_BATTERY_V ? "#FFD166" : "#51DF99";
 
         telemetry.clearAll();
-        telemetry.addLine(color("<b>HELIX HYDRAULICS | #25879</b>", "#55BBFF"));
-        if (!detailsPage) {
-            if (rpmReady) {
-                boolean bright = ((int) (readyFlashTimer.milliseconds() / 500)) % 2 == 0;
-                telemetry.addLine(color("<big><big><b>*** READY TO SHOOT ***</b></big></big>",
-                        bright ? "#00FF55" : "#197843"));
-            } else if (shooterFault) {
-                telemetry.addLine(color("<big><b>!!! SHOOTER FAULT !!!</b></big>", "#FF5964"));
-            } else if (overspeedCoasting) {
-                telemetry.addLine(color("<big><b>OVERSPEED - COAST</b></big>", "#FFD166"));
-            } else if (shooterOn) {
-                telemetry.addLine(color("<big><b>NOT READY - WAIT FOR RPM</b></big>", "#FFD166"));
-            } else {
-                telemetry.addLine(color("<big><b>SHOOTER OFF</b></big>", "#9BA9BB"));
-            }
-            telemetry.addLine(mono(String.format("RPM ACT %.0f  TARGET %.0f  ERR %+.0f",
-                    actualRPM, targetRPM, rpmError)));
-            telemetry.addLine(color(mono("RPM " + gauge(filteredRPM, targetRPM, 14)),
-                    rpmReady ? "#51DF99" : "#55BBFF"));
-            telemetry.addLine(mono(String.format("PWR %.1f%%  I %sA  BAT %sV  ",
-                    shooterPower * 100.0, fmt(amps, 1), fmt(volts, 1)))
-                    + color(batteryState, batteryColor));
-            telemetry.addLine(color("<b>INTAKE " + intakeStatusText()
-                    + " | TIME LEFT " + intakeCountdownText() + "</b>",
-                    intakeTimedOut ? "#FFD166"
-                    : intakeMode == IntakeMode.OFF ? "#9BA9BB" : "#51DF99"));
-            telemetry.addLine("GATE " + status(gatePushing, "PUSH", "CLOSED")
-                    + "  STICK " + status(stickOpen, "OPEN", "CLOSED"));
-            telemetry.addLine(mono(String.format("GATE OPEN %.3f | TRAVEL %.3f",
+        telemetry.addLine(color("<b>25879 | " + alliance + "</b>", "#55BBFF"));
+        telemetry.addLine(color("<big><b>" + (rpmReady ? "READY TO SHOOT"
+                : shooterOn ? reason : "SHOOTER OFF") + "</b></big>", stateColor));
+        telemetry.addLine(mono(String.format(Locale.US, "RPM %.0f / %.0f | ERR %+.0f",
+                actualRPM, targetRPM, actualRPM - targetRPM)));
+        addVisionTelemetry(detailsPage);
+        telemetry.addLine("INTAKE " + intakeStatusText() + " " + intakeCountdownText()
+                + " | GATE " + status(gatePushing, "OPEN", "CLOSED")
+                + " | STICK " + status(stickOpen, "OPEN", "CLOSED"));
+        telemetry.addLine(mono(String.format(Locale.US, "PWR %.0f%% | BAT %sV ",
+                shooterPower * 100, fmt(volts, 1))) + color(batteryState, batteryColor));
+        if (detailsPage) {
+            telemetry.addLine(mono(String.format(Locale.US, "Filtered %.1f | I-term %+.4f | %sA",
+                    filteredRPM, integratedPower, fmt(amps, 1))));
+            telemetry.addLine(mono(String.format(Locale.US,
+                    "Ready: +/-%.0f filtered, +/-%.0f raw, %.0f ms",
+                    RPM_READY_BAND, RPM_RAW_BAND, RPM_READY_TIME_MS)));
+            telemetry.addLine(mono(String.format(Locale.US, "Gate open %.3f | travel %.3f",
                     gateOpenPosition(), gateTravel)));
-            telemetry.addLine("DRIVER GP" + driveController
-                    + "  DRIVE " + (precisionDrive ? "25%" : "100%")
-                    + "  TURN " + (precisionTurn ? "25%" : "100%"));
-            addControlGuide();
-        } else {
-            telemetry.addLine(color("<b>DIAGNOSTICS | LB: MATCH</b>", "#FFD166"));
-            telemetry.addLine("Shooter: " + color(state, stateColor));
-            telemetry.addLine(mono(String.format("Target: %.0f RPM  Raw: %.1f RPM",
-                    targetRPM, actualRPM)));
-            telemetry.addLine(mono(String.format("Filtered: %.1f  Error: %+.1f RPM",
-                    filteredRPM, targetRPM - filteredRPM)));
-            telemetry.addLine("Stable +/-20 RPM for 350ms: " + status(rpmReady, "YES", "NO"));
-            telemetry.addLine(mono(String.format("Power: %.2f%%  PI I-term: %+.4f",
-                    shooterPower * 100.0, integratedPower)));
-            telemetry.addLine(mono("Current: " + fmt(amps, 2) + " A"));
-            telemetry.addLine(color("Battery: " + fmt(volts, 2)
-                    + " V " + batteryState, batteryColor));
-            telemetry.addLine(mono(String.format("Gate: %.3f  Stick: %.3f",
-                    gate.getPosition(), stick.getPosition())));
-            telemetry.addLine(mono(String.format("Gate closed %.3f | open %.3f | travel %.3f",
-                    GATE_CLOSED, gateOpenPosition(), gateTravel)));
-            telemetry.addLine("Intake: " + intakeStatusText()
-                    + " | Time left: " + intakeCountdownText());
-            telemetry.addLine("Shooter " + status(shooterOn, "ON", "OFF"));
-            telemetry.addLine("Encoder: 28 ticks/motor rev | 1:1 assumed");
-            if (shooterFault) telemetry.addLine("SHOOTER FAULT: CHECK ENCODER / MOTOR");
-            telemetry.addLine("LB: back to MATCH screen");
+            telemetry.addLine("GP" + driveController + " | L3/R3 precision | START+Dpad gate trim");
         }
+        telemetry.addLine("BACK: " + (detailsPage ? "MATCH" : "DETAILS") + " | Y: GATE");
         telemetry.update();
     }
 
@@ -555,27 +1544,8 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
                 INTAKE_TIMEOUT_S - intakeTimer.seconds()));
     }
 
-    private void addControlGuide() {
-        telemetry.addLine(color("<b>GAMEPADS 1 &amp; 2 - SAME COMMANDS</b>", "#55BBFF"));
-        telemetry.addLine("L STICK MOVE/STRAFE | R STICK TURN | LT/RT SLOW");
-        telemetry.addLine("A SHOOT TOGGLE | B STICK TOGGLE");
-        telemetry.addLine("X FWD INTAKE HOLD | DPAD LEFT REV HOLD");
-        telemetry.addLine("Y GATE HOLD (MANUAL, ANY RPM)");
-        telemetry.addLine("DPAD UP +10 / DOWN -10 RPM | LB DETAILS");
-        telemetry.addLine("HOLD RB + DPAD UP/DOWN = GATE TRAVEL +/-0.010");
-        telemetry.addLine("INTAKE MAX 10s | RELEASE BEFORE RESTART");
-    }
-
     private String status(boolean enabled, String yes, String no) {
         return color(enabled ? yes : no, enabled ? "#51DF99" : "#9BA9BB");
-    }
-
-    private String gauge(double actual, double target, int width) {
-        double fraction = target > 0 ? actual / target : 0;
-        int filled = (int) Math.round(Range.clip(fraction, 0, 1) * width);
-        StringBuilder s = new StringBuilder("[");
-        for (int i = 0; i < width; i++) s.append(i < filled ? "#" : "-");
-        return s.append("]").toString();
     }
 
     private String color(String content, String hex) {
