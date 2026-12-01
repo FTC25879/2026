@@ -34,14 +34,16 @@ import java.util.Locale;
  * D-pad LEFT reverse intake; Y manual gate hold (any RPM).
  * D-pad RIGHT hold = align to an upright HIVE on your alliance (turn only).
  * Release to stop aiming; joysticks or Y cancel aim until released. Camera acquires heading; IMU turns in bounded steps; camera validates.
- * INIT D-pad LEFT=RED, RIGHT=BLUE; UP/DOWN jog both flower servos.
+ * INIT D-pad LEFT=RED, RIGHT=BLUE; UP/DOWN adjusts gate travel; Y previews gate.
+ * INIT START + UP/DOWN jogs both flower servos.
  * Optional INIT camera calibration: align the ball exit at exactly 35 in
  * horizontally from the center of the HIVE mouth; hold A for 1 second.
- * Gate stays CLOSED; drivetrain, shooter and intake remain OFF in INIT.
- * Match D-pad UP/DOWN +/-10 RPM; START + UP/DOWN gate travel trim.
+ * Drivetrain, shooter and intake remain OFF in INIT.
+ * Match D-pad UP/DOWN +/-10 RPM; RB + UP/DOWN gate travel trim (Reyansh).
  * BACK (front center button) diagnostics; L3/R3 hold precision drive/turn.
- * ALL FOUR REAR BUMPERS/TRIGGERS ARE UNUSED.
- * Preserves original hardware names, motor directions, PI coefficients and
+ * Rear triggers and LB remain unused; RB is used only for master gate trim.
+ * Shooter/gate control and constants match the Reyansh master.
+ * Preserves original hardware names, motor directions, camera/IMU aiming and
  * 28 ticks/motor revolution (1:1). Test aiming with shooter OFF first.
  */
 @TeleOp(name = "25879 - Luca Competition TeleOp Dual")
@@ -71,8 +73,6 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
 
     // Shooter speed control. Adjust after measured on-robot testing.
     private static final double DEFAULT_TARGET_RPM = 2550.0;
-    // Keep the previously tuned feed-forward calibration independent of starting RPM.
-    private static final double FEEDFORWARD_REFERENCE_RPM = 2650.0;
     private static final double RPM_STEP = 10.0;
     private static final double MIN_TARGET_RPM = 0.0;
     private static final double MAX_TARGET_RPM = 6000.0;
@@ -89,13 +89,9 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
     private static final double STARTUP_POWER_RAMP_PER_S = 0.60;
     private static final double OVERSPEED_COAST_RPM = 130.0;
     private static final double OVERSPEED_RESUME_RPM = 30.0;
-    // Readiness is an indicator, not a gate interlock. Tune by shot tests.
-    private static final double RPM_READY_BAND = 60.0;
-    private static final double RPM_RAW_BAND = 100.0;
-    private static final double RPM_READY_TIME_MS = 160.0;
-    // Hysteresis prevents flicker, but a significant shot-induced dip clears READY.
-    private static final double RPM_READY_EXIT_BAND = 80.0;
-    private static final double RPM_RAW_EXIT_BAND = 125.0;
+    private static final double RPM_READY_BAND = 20.0;
+    private static final double RPM_RAW_BAND = 50.0;
+    private static final double RPM_READY_TIME_MS = 350.0;
 
     private double targetRPM = DEFAULT_TARGET_RPM;
     private double actualRPM = 0;
@@ -108,15 +104,12 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
     private boolean overspeedCoasting = false;
     private boolean rpmInRange = false;
     private boolean rpmReady = false;
-    private boolean freshRpmControlSample = false;
-    private int consecutiveReadySamples = 0;
     private final ElapsedTime controlTimer = new ElapsedTime();
     private final ElapsedTime spinupTimer = new ElapsedTime();
     private final ElapsedTime stableTimer = new ElapsedTime();
 
     // GATE POSITION DEFAULTS: set GATE_DEFAULT_OPEN to the desired open position.
     // The gate starts CLOSED (0.189) and opens to 0.349 when Y is held.
-    // Default travel = 0.160, matching the Driver Hub gate setup screenshot.
     // Legal GATE_DEFAULT_OPEN range with current limits: 0.209 through 0.500.
     private static final double GATE_CLOSED = 0.189;
     private static final double GATE_DEFAULT_OPEN = 0.349;
@@ -134,6 +127,16 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
     private static final double NORMAL_SPEED = 1.0;
     private static final double PRECISION_SPEED = 0.25;
     private static final double DRIVE_DEADBAND = 0.08;
+
+    // STRAIGHT DRIVE COMPENSATION (forward AND reverse).
+    // Start at 1.00, then reduce the gain of a faster wheel in 0.01-0.02 steps.
+    // 0.98 means 2% less longitudinal power. Example: left side too fast =
+    // lower both FRONT_LEFT_FORWARD_GAIN and BACK_LEFT_FORWARD_GAIN slightly.
+    // Leave strafe, manual turn, and IMU auto-aim power unchanged.
+    private static final double FRONT_LEFT_FORWARD_GAIN = 1.00;
+    private static final double BACK_LEFT_FORWARD_GAIN = 1.00;
+    private static final double FRONT_RIGHT_FORWARD_GAIN = 0.98;
+    private static final double BACK_RIGHT_FORWARD_GAIN = 0.98;
     private int driveController = 1;
     private boolean precisionDrive = false;
     private boolean precisionTurn = false;
@@ -196,7 +199,7 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
     private static final RevHubOrientationOnRobot.LogoFacingDirection IMU_LOGO =
             RevHubOrientationOnRobot.LogoFacingDirection.UP;
     private static final RevHubOrientationOnRobot.UsbFacingDirection IMU_USB =
-            RevHubOrientationOnRobot.UsbFacingDirection.BACKWARD;
+            RevHubOrientationOnRobot.UsbFacingDirection.FORWARD;
     private IMU imu;
     private boolean imuInitialized, imuValid;
     private double imuYaw, imuRate;
@@ -386,8 +389,10 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
     }
 
     private void updateFlowerJogInInit(long now) {
-        boolean up = gamepad1.dpad_up || gamepad2.dpad_up;
-        boolean down = gamepad1.dpad_down || gamepad2.dpad_down;
+        boolean up = (gamepad1.start && gamepad1.dpad_up)
+                || (gamepad2.start && gamepad2.dpad_up);
+        boolean down = (gamepad1.start && gamepad1.dpad_down)
+                || (gamepad2.start && gamepad2.dpad_down);
         int direction = up == down ? 0 : up ? 1 : -1;
         if (!flowerServosReady || direction == 0) {
             lastFlowerJogDirection = 0;
@@ -429,10 +434,12 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
         }
     }
 
-    // INIT is intentionally simple: no gate adjustment, no gate preview, no
-    // raw rapidly changing vision numbers and no drivetrain/shooter movement.
+    // INIT: restore the master gate trim/preview alongside Android vision and flowers.
+    // Drivetrain, shooter and intake remain off.
     private void runInitSetup() {
         long nextDisplayNs = 0;
+        boolean previousUp = false;
+        boolean previousDown = false;
         gatePushing = false;
         gate.setPosition(GATE_CLOSED);
         while (!isStarted() && !isStopRequested()) {
@@ -450,6 +457,21 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
                 initCameraCandidate = false;
                 initCameraCandidateSinceNs = now;
             }
+
+            // Unmodified D-pad UP/DOWN adjusts gate travel just like Reyansh.
+            // START + D-pad UP/DOWN is reserved for the two flower servos.
+            boolean up = (gamepad1.dpad_up && !gamepad1.start)
+                    || (gamepad2.dpad_up && !gamepad2.start);
+            boolean down = (gamepad1.dpad_down && !gamepad1.start)
+                    || (gamepad2.dpad_down && !gamepad2.start);
+            if (up && !previousUp && !down) changeGateTravel(+1);
+            else if (down && !previousDown && !up) changeGateTravel(-1);
+            previousUp = up;
+            previousDown = down;
+
+            // Master gate preview: Y hold opens, release closes; shooter off.
+            gatePushing = gamepad1.y || gamepad2.y;
+            gate.setPosition(gatePushing ? gateOpenPosition() : GATE_CLOSED);
 
             readImu(now);
             updateFlowerJogInInit(now);
@@ -486,14 +508,18 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
                             : "WAIT FOR HIVE"), initCameraReady ? "#51DF99" : "#FFD166"));
                     telemetry.addLine("CAL: " + calibrationStatus);
                 }
-                telemetry.addLine(color("<b>FLOWERS: UP + / DOWN - (hold to move)</b>", "#55BBFF"));
+                telemetry.addLine(color("<b>FLOWERS: START + UP/DOWN (hold)</b>", "#55BBFF"));
                 if (flowerServosReady) {
                     telemetry.addLine(mono(String.format(Locale.US,
                             "Both %.3f | %s", flowerTestPosition,
                             flowerCommanded ? "HOLD" : "NOT COMMANDED")));
                     if (FLOWER2_REVERSED) telemetry.addLine("Left servo mirrored");
                 } else telemetry.addLine(color(flowerStatus, "#FF5964"));
-                telemetry.addLine("Gate closed | START = match");
+                telemetry.addLine(color("<b>GATE: UP/DOWN | Hold Y to preview</b>", "#55BBFF"));
+                telemetry.addLine(mono(String.format(Locale.US,
+                        "Closed %.3f | Open %.3f | Travel %.3f",
+                        GATE_CLOSED, gateOpenPosition(), gateTravel)));
+                telemetry.addLine("No balls during gate preview. START = match.");
                 telemetry.update();
             }
             sleep(40);
@@ -546,16 +572,15 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
                 || (gamepad2.dpad_up && !lastUp2);
         boolean downPressed = (gamepad1.dpad_down && !lastDown1)
                 || (gamepad2.dpad_down && !lastDown2);
-        // START (front center button) modifies D-pad UP/DOWN for gate trim.
-        boolean gateTrim = gamepad1.start || gamepad2.start;
-        boolean aimingButtonHeld = gamepad1.dpad_right || gamepad2.dpad_right;
-        if (upPressed && !down && !aimingButtonHeld) {
+        // RB switches D-pad UP/DOWN from shooter RPM to gate travel trim.
+        boolean gateTrim = gamepad1.right_bumper || gamepad2.right_bumper;
+        if (upPressed && !down) {
             if (gateTrim) changeGateTravel(+1);
             else {
                 targetRPM = Math.min(MAX_TARGET_RPM, targetRPM + RPM_STEP);
                 resetReadiness();
             }
-        } else if (downPressed && !up && !aimingButtonHeld) {
+        } else if (downPressed && !up) {
             if (gateTrim) changeGateTravel(-1);
             else {
                 targetRPM = Math.max(MIN_TARGET_RPM, targetRPM - RPM_STEP);
@@ -602,10 +627,10 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
     }
 
     private void resetReadiness() {
-        // Keep READY logic completely independent of manual gate control.
+        gatePushing = false;
+        if (gate != null) gate.setPosition(GATE_CLOSED);
         rpmInRange = false;
         rpmReady = false;
-        consecutiveReadySamples = 0;
         stableTimer.reset();
     }
 
@@ -628,7 +653,6 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
 
     // Software PI speed control with anti-windup and overspeed coast.
     private void updateShooter() {
-        freshRpmControlSample = false;
         actualRPM = Math.abs(shooter.getVelocity()) * 60.0 / TICKS_PER_MOTOR_REV;
 
         if (shooterOn && !shooterFault && spinupTimer.seconds() > 1.5
@@ -657,10 +681,9 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
         } else {
             filteredRPM += RPM_FILTER_ALPHA * (actualRPM - filteredRPM);
         }
-        freshRpmControlSample = true;
         double error = targetRPM - filteredRPM;
         double feedForward = Range.clip(START_POWER
-                        + (targetRPM - FEEDFORWARD_REFERENCE_RPM) / NOMINAL_FREE_RPM,
+                        + (targetRPM - DEFAULT_TARGET_RPM) / NOMINAL_FREE_RPM,
                 0.0, 1.0);
         double upperLimit = Range.clip(START_POWER
                         + spinupTimer.seconds() * STARTUP_POWER_RAMP_PER_S,
@@ -702,32 +725,15 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
     }
 
     private void updateShooterStatus() {
-        if (!shooterOn || shooterFault || targetRPM <= 0
-                || !filterInitialized || overspeedCoasting
-                || !finite(actualRPM) || !finite(filteredRPM)) {
+        if (!shooterOn || shooterFault || targetRPM <= 0) {
             resetReadiness();
             return;
         }
-        double filteredError = Math.abs(filteredRPM - targetRPM);
-        double rawError = Math.abs(actualRPM - targetRPM);
-        if (rpmReady) {
-            if (filteredError > RPM_READY_EXIT_BAND || rawError > RPM_RAW_EXIT_BAND) {
-                resetReadiness();
-            }
-            return;
-        }
-        // Enter READY only on new controller samples; don't count duplicated reads.
-        if (!freshRpmControlSample) return;
-        boolean inBandNow = filteredError <= RPM_READY_BAND && rawError <= RPM_RAW_BAND;
-        if (!inBandNow) {
-            resetReadiness();
-            return;
-        }
-        if (!rpmInRange) stableTimer.reset();
-        rpmInRange = true;
-        consecutiveReadySamples++;
-        rpmReady = consecutiveReadySamples >= 4
-                && stableTimer.milliseconds() >= RPM_READY_TIME_MS;
+        boolean inBandNow = Math.abs(filteredRPM - targetRPM) <= RPM_READY_BAND
+                && Math.abs(actualRPM - targetRPM) <= RPM_RAW_BAND;
+        if (inBandNow && !rpmInRange) stableTimer.reset();
+        rpmInRange = inBandNow;
+        rpmReady = inBandNow && stableTimer.milliseconds() >= RPM_READY_TIME_MS;
     }
 
     private String rpmWaitReason() {
@@ -735,9 +741,9 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
         if (shooterFault) return "ENCODER / SPIN FAULT";
         if (targetRPM <= 0) return "TARGET 0";
         if (overspeedCoasting) return "OVERSPEED - COAST";
+        if (rpmReady) return "READY";
         if (!filterInitialized) return "WAITING FOR FIRST RPM SAMPLE";
         if (!finite(actualRPM) || !finite(filteredRPM)) return "INVALID RPM";
-        if (rpmReady) return "READY";
         if (Math.abs(filteredRPM - targetRPM) > RPM_READY_BAND) {
             return filteredRPM < targetRPM ? "BELOW TARGET" : "ABOVE TARGET";
         }
@@ -1080,10 +1086,12 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
     private void applyDrive(double forward, double strafe, double turn) {
         double ds = precisionDrive ? PRECISION_SPEED : NORMAL_SPEED;
         double ts = precisionTurn ? PRECISION_SPEED : NORMAL_SPEED;
-        double fl = forward * ds + turn * ts + strafe * ds;
-        double bl = forward * ds + turn * ts - strafe * ds;
-        double fr = forward * ds - turn * ts - strafe * ds;
-        double br = forward * ds - turn * ts + strafe * ds;
+        // Apply each gain only to the longitudinal component, before shared
+        // normalization so no motor exceeds +/-1 and wheel ratios are preserved.
+        double fl = forward * ds * FRONT_LEFT_FORWARD_GAIN + turn * ts + strafe * ds;
+        double bl = forward * ds * BACK_LEFT_FORWARD_GAIN + turn * ts - strafe * ds;
+        double fr = forward * ds * FRONT_RIGHT_FORWARD_GAIN - turn * ts - strafe * ds;
+        double br = forward * ds * BACK_RIGHT_FORWARD_GAIN - turn * ts + strafe * ds;
         double max = Math.max(1.0, Math.max(Math.max(Math.abs(fl), Math.abs(bl)),
                 Math.max(Math.abs(fr), Math.abs(br))));
         frontLeft.setPower(fl / max);
@@ -1523,7 +1531,11 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
                     RPM_READY_BAND, RPM_RAW_BAND, RPM_READY_TIME_MS)));
             telemetry.addLine(mono(String.format(Locale.US, "Gate open %.3f | travel %.3f",
                     gateOpenPosition(), gateTravel)));
-            telemetry.addLine("GP" + driveController + " | L3/R3 precision | START+Dpad gate trim");
+            telemetry.addLine(mono(String.format(Locale.US,
+                    "Drive gains FL %.2f BL %.2f FR %.2f BR %.2f",
+                    FRONT_LEFT_FORWARD_GAIN, BACK_LEFT_FORWARD_GAIN,
+                    FRONT_RIGHT_FORWARD_GAIN, BACK_RIGHT_FORWARD_GAIN)));
+            telemetry.addLine("GP" + driveController + " | L3/R3 precision | RB+Dpad gate trim");
         }
         telemetry.addLine("BACK: " + (detailsPage ? "MATCH" : "DETAILS") + " | Y: GATE");
         telemetry.update();
