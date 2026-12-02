@@ -36,6 +36,7 @@ import java.util.Locale;
  * Release to stop aiming; joysticks or Y cancel aim until released. Camera acquires heading; IMU turns in bounded steps; camera validates.
  * INIT D-pad LEFT=RED, RIGHT=BLUE; UP/DOWN adjusts gate travel; Y previews gate.
  * INIT START + UP/DOWN jogs both flower servos.
+ * INIT X = -10 ms, B = +10 ms shooter recovery lookahead.
  * Optional INIT camera calibration: align the ball exit at exactly 35 in
  * horizontally from the center of the HIVE mouth; hold A for 1 second.
  * Drivetrain, shooter and intake remain OFF in INIT.
@@ -86,6 +87,18 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
     private static final double MAX_NEGATIVE_INTEGRAL = 0.30;
     private static final double RPM_FILTER_ALPHA = 0.55;
     private static final double CONTROL_PERIOD_S = 0.040;
+
+    // Shot recovery: anticipate rising RPM near target; taper power before overshoot.
+    // Keep the normal PI gains and steady-speed power calibration unchanged.
+    private static final double RECOVERY_WINDOW_RPM = 200.0;
+    private static final int RECOVERY_LOOKAHEAD_DEFAULT_MS = 80;
+    private static final int RECOVERY_LOOKAHEAD_MIN_MS = 0;
+    private static final int RECOVERY_LOOKAHEAD_MAX_MS = 200;
+    private static final int RECOVERY_LOOKAHEAD_STEP_MS = 10;
+    private int recoveryLookaheadMs = RECOVERY_LOOKAHEAD_DEFAULT_MS;
+    private boolean recoveryTuneLatched = true; // release both buttons before accepting a press
+    private static final double RECOVERY_MAX_LEAD_RPM = 75.0;
+    private static final double RECOVERY_MIN_RISE_RPM_PER_S = 200.0;
     private static final double STARTUP_POWER_RAMP_PER_S = 0.60;
     private static final double OVERSPEED_COAST_RPM = 130.0;
     private static final double OVERSPEED_RESUME_RPM = 30.0;
@@ -96,6 +109,7 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
     private double targetRPM = DEFAULT_TARGET_RPM;
     private double actualRPM = 0;
     private double filteredRPM = 0;
+    private double previousControlRPM = 0;
     private double shooterPower = 0;
     private double integratedPower = 0;
     private boolean filterInitialized = false;
@@ -116,7 +130,7 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
     private static final double GATE_TRAVEL_STEP = 0.010;
     private static final double GATE_TRAVEL_MIN = 0.020;
     private static final double GATE_TRAVEL_MAX = 0.311;
-    // Keep live gamepad tuning as travel offset from the closed position.
+    // Keep live gamepad tuning as a travel offset from the closed position.
     private double gateTravel = Range.clip(GATE_DEFAULT_OPEN - GATE_CLOSED,
             GATE_TRAVEL_MIN, GATE_TRAVEL_MAX);
     private static final double STICK_CLOSED = 0.80;
@@ -135,8 +149,8 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
     // Leave strafe, manual turn, and IMU auto-aim power unchanged.
     private static final double FRONT_LEFT_FORWARD_GAIN = 1.00;
     private static final double BACK_LEFT_FORWARD_GAIN = 1.00;
-    private static final double FRONT_RIGHT_FORWARD_GAIN = 0.98;
-    private static final double BACK_RIGHT_FORWARD_GAIN = 0.98;
+    private static final double FRONT_RIGHT_FORWARD_GAIN = 1.00;
+    private static final double BACK_RIGHT_FORWARD_GAIN = 1.00;
     private int driveController = 1;
     private boolean precisionDrive = false;
     private boolean precisionTurn = false;
@@ -444,6 +458,8 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
         gate.setPosition(GATE_CLOSED);
         while (!isStarted() && !isStopRequested()) {
             long now = System.nanoTime();
+            // Refresh INIT immediately when the setting changes.
+            if (updateRecoveryLookaheadInInit()) nextDisplayNs = 0;
 
             boolean red = gamepad1.dpad_left || gamepad2.dpad_left;
             boolean blue = gamepad1.dpad_right || gamepad2.dpad_right;
@@ -488,6 +504,10 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
                 nextDisplayNs = now + INIT_DISPLAY_PERIOD_NS;
                 telemetry.clearAll();
                 telemetry.addLine(color("<b>25879 | BEFORE START</b>", "#55BBFF"));
+                telemetry.addLine(color("<b>SHOOTER RECOVERY: " + recoveryLookaheadMs
+                        + " ms (default " + RECOVERY_LOOKAHEAD_DEFAULT_MS + ")</b>", "#51DF99"));
+                telemetry.addLine("X (Square) -10 | B (Circle) +10 ms");
+                telemetry.addLine("Press and release for each step. Release before START.");
                 telemetry.addLine("1. D-pad LEFT = RED | RIGHT = BLUE");
                 telemetry.addLine(color("Alliance: " + (alliance == Alliance.NOT_SELECTED
                                 ? "CHOOSE RED OR BLUE" : alliance.toString()),
@@ -538,6 +558,25 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
         lastB2 = gamepad2.b;
         lastBack1 = gamepad1.back;
         lastBack2 = gamepad2.back;
+    }
+
+    // X/B in INIT changes recovery lookahead one step per button press.
+    // Both gamepads work; release both buttons to arm the next adjustment.
+    private boolean updateRecoveryLookaheadInInit() {
+        boolean decrease = gamepad1.x || gamepad2.x;
+        boolean increase = gamepad1.b || gamepad2.b;
+        if (!decrease && !increase) {
+            recoveryTuneLatched = false;
+            return false;
+        }
+        if (recoveryTuneLatched) return false;
+        recoveryTuneLatched = true;
+        if (increase == decrease) return false; // opposing commands: no change
+        int before = recoveryLookaheadMs;
+        recoveryLookaheadMs = Math.max(RECOVERY_LOOKAHEAD_MIN_MS,
+                Math.min(RECOVERY_LOOKAHEAD_MAX_MS, recoveryLookaheadMs
+                        + (increase ? RECOVERY_LOOKAHEAD_STEP_MS : -RECOVERY_LOOKAHEAD_STEP_MS)));
+        return recoveryLookaheadMs != before;
     }
 
     private double gateOpenPosition() {
@@ -637,6 +676,7 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
     private void resetShooterControl() {
         resetReadiness();
         filterInitialized = false;
+        previousControlRPM = 0;
         integratedPower = 0;
         overspeedCoasting = false;
         shooterFault = false;
@@ -665,6 +705,7 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
         if (!shooterOn || shooterFault || targetRPM <= 0) {
             shooterPower = 0;
             integratedPower = 0;
+            previousControlRPM = actualRPM;
             overspeedCoasting = false;
             shooter.setPower(0);
             return;
@@ -675,13 +716,31 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
         controlTimer.reset();
         double dt = Range.clip(elapsed, 0.01, 0.15);
 
+        // Use consecutive controller samples, not repeated reads inside the main loop.
+        double riseRateRPM = filterInitialized
+                ? (actualRPM - previousControlRPM) / elapsed : 0.0;
+        previousControlRPM = actualRPM;
         if (!filterInitialized) {
             filteredRPM = actualRPM;
             filterInitialized = true;
         } else {
             filteredRPM += RPM_FILTER_ALPHA * (actualRPM - filteredRPM);
         }
-        double error = targetRPM - filteredRPM;
+
+        // After a shot the filter lags behind the rising raw RPM. Near target,
+        // use the faster of the two readings to avoid continuing to add power.
+        boolean recoveringNearTarget = actualRPM >= targetRPM - RECOVERY_WINDOW_RPM
+                && actualRPM > filteredRPM && riseRateRPM > RECOVERY_MIN_RISE_RPM_PER_S;
+        double recoveryLeadRPM = recoveringNearTarget
+                ? Range.clip((riseRateRPM - RECOVERY_MIN_RISE_RPM_PER_S)
+                             * (recoveryLookaheadMs / 1000.0), 0.0, RECOVERY_MAX_LEAD_RPM)
+                : 0.0;
+        // React immediately if raw RPM reaches/exceeds the target too.
+        double controlRPM = recoveringNearTarget || actualRPM >= targetRPM
+                ? Math.max(filteredRPM, actualRPM) : filteredRPM;
+        double error = targetRPM - controlRPM;
+        // Bounded derivative-on-measurement damping; no active reverse braking.
+        double proportionalError = error - recoveryLeadRPM;
         double feedForward = Range.clip(START_POWER
                         + (targetRPM - DEFAULT_TARGET_RPM) / NOMINAL_FREE_RPM,
                 0.0, 1.0);
@@ -711,15 +770,18 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
         if (error < -50.0) {
             integratedPower = Math.min(integratedPower, 0.0);
         }
-        double preliminary = feedForward + SHOOTER_KP * error + integratedPower;
-        if (error > 0.0 && error < 180.0 && preliminary < upperLimit) {
+        double preliminary = feedForward + SHOOTER_KP * proportionalError + integratedPower;
+        // Do not accumulate extra integral power while RPM is rapidly recovering.
+        // Resume normal integration as soon as the flywheel is no longer rising fast.
+        if (!recoveringNearTarget && error > 0.0 && error < 180.0
+                && preliminary < upperLimit) {
             integratedPower += SHOOTER_KI_UP * error * dt;
         } else if (error < 0.0 && preliminary > 0.0) {
             integratedPower += SHOOTER_KI_DOWN * error * dt;
         }
         integratedPower = Range.clip(integratedPower,
                 -MAX_NEGATIVE_INTEGRAL, MAX_POSITIVE_INTEGRAL);
-        shooterPower = Range.clip(feedForward + SHOOTER_KP * error
+        shooterPower = Range.clip(feedForward + SHOOTER_KP * proportionalError
                 + integratedPower, 0.0, upperLimit);
         shooter.setPower(shooterPower);
     }
@@ -1529,6 +1591,7 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
             telemetry.addLine(mono(String.format(Locale.US,
                     "Ready: +/-%.0f filtered, +/-%.0f raw, %.0f ms",
                     RPM_READY_BAND, RPM_RAW_BAND, RPM_READY_TIME_MS)));
+            telemetry.addLine("Shooter recovery lookahead: " + recoveryLookaheadMs + " ms");
             telemetry.addLine(mono(String.format(Locale.US, "Gate open %.3f | travel %.3f",
                     gateOpenPosition(), gateTravel)));
             telemetry.addLine(mono(String.format(Locale.US,
