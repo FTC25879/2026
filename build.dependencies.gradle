@@ -19,7 +19,7 @@ dependencies {
     implementation 'com.pedropathing:revhub:3.0.2'
     // implementation 'com.pedropathing:tuning:1.0.1'
 
-    implementation('com.pedropathing:tuning:1.0.2') {
-        exclude group: 'dev.frozenmilk.sinister', module: 'Sloth'
+    implementation('com.pedropathing:tuning:1.0.3') {
+        //exclude group: 'dev.frozenmilk.sinister', module: 'Sloth'
     }
 }

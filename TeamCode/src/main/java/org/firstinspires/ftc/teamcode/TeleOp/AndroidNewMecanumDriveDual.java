@@ -1,6 +1,7 @@
 package org.firstinspires.ftc.teamcode.TeleOp;
 
 import android.annotation.SuppressLint;
+import android.content.SharedPreferences;
 import android.util.Size;
 
 import com.qualcomm.robotcore.eventloop.opmode.LinearOpMode;
@@ -23,6 +24,10 @@ import org.firstinspires.ftc.vision.apriltag.AprilTagProcessor;
 import org.firstinspires.ftc.vision.apriltag.AprilTagDetection;
 import org.firstinspires.ftc.vision.apriltag.AprilTagClusterDetection;
 import org.firstinspires.ftc.vision.apriltag.AprilTagGameDatabase;
+import java.io.BufferedWriter;
+import java.io.File;
+import java.io.FileWriter;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -36,14 +41,34 @@ import java.util.Locale;
  * Release to stop aiming; joysticks or Y cancel aim until released. Camera acquires heading; IMU turns in bounded steps; camera validates.
  * INIT D-pad LEFT=RED, RIGHT=BLUE; UP/DOWN adjusts gate travel; Y previews gate.
  * INIT START + UP/DOWN jogs both flower servos.
- * INIT X = -10 ms, B = +10 ms shooter recovery lookahead.
+ * INIT X/B = decrease/increase shooter KP (one step per press).
+ * INIT LB toggles empty-shooter calibration (optional; no motor movement in INIT).
+ * CALIBRATION: remove ALL balls, arm with LB, START, then press A to spin up.
+ * Leave the robot still and EMPTY. Calibration automatically coasts to a full
+ * stop and restarts under normal P+FF control to verify the candidate voltage.
+ * Wait for CAL VERIFIED & SAVED and the shooter to stop. A cancels at any time,
+ * STOP always works. Do not approach the wheel during the automatic restart.
+ * Holding voltage and KP are saved locally; only verified calibration is saved.
+ * PF controller: voltage feedforward + proportional feedback, no normal PID I/D
+ * or reverse braking. Y still manually operates the gate at any RPM.
+ * A separate, bounded live feedforward trim learns only in uninterrupted quiet
+ * windows. Interference resets the complete sample; no live trim is saved.
+ * Initial 7.10 V @ 2550 is estimated from the latest test log; LB verifies it.
+ * Battery is measured in INIT and throughout the match; motor duty = requested
+ * motor voltage / live battery voltage. No recalibration solely for battery drain.
+ * Feedback uses a 150 ms encoder position/time slope; the 500 ms slope is used
+ * for accurate dashboard RPM and readiness. Raw hub RPM remains in CSV and for
+ * safety only, except during the brief initial history-fill period.
+ * CSV log: app external files/shooterLogs (one file/run), ~20ms sample target.
+ * Retrieve with adb pull /sdcard/Android/data/com.qualcomm.ftcrobotcontroller/files/shooterLogs
+ * Always test with flywheel guarded, clear launch area, and a person ready to STOP.
  * Optional INIT camera calibration: align the ball exit at exactly 35 in
  * horizontally from the center of the HIVE mouth; hold A for 1 second.
  * Drivetrain, shooter and intake remain OFF in INIT.
  * Match D-pad UP/DOWN +/-10 RPM; RB + UP/DOWN gate travel trim (Reyansh).
  * BACK (front center button) diagnostics; L3/R3 hold precision drive/turn.
- * Rear triggers and LB remain unused; RB is used only for master gate trim.
- * Shooter/gate control and constants match the Reyansh master.
+ * Rear triggers remain unused; LB is used only in INIT, RB only for gate trim.
+ * Gate behavior/constants remain identical to the Reyansh master.
  * Preserves original hardware names, motor directions, camera/IMU aiming and
  * 28 ticks/motor revolution (1:1). Test aiming with shooter OFF first.
  */
@@ -72,55 +97,133 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
     private int lastFlowerJogDirection;
     private String flowerStatus = "NOT CONFIGURED";
 
-    // Shooter speed control. Adjust after measured on-robot testing.
+    // Shooter control: voltage feedforward + proportional error. No I/D.
     private static final double DEFAULT_TARGET_RPM = 2550.0;
     private static final double RPM_STEP = 10.0;
     private static final double MIN_TARGET_RPM = 0.0;
     private static final double MAX_TARGET_RPM = 6000.0;
     private static final double TICKS_PER_MOTOR_REV = 28.0;
+    private static final double REFERENCE_VOLTAGE = 12.0;
+    private static final double DEFAULT_HOLDING_VOLTAGE = 7.10; // estimate, not a verified calibration
+    private static final double KP_DEFAULT = 0.00020; // power/RPM at 12V
+    private static final double KP_STEP = 0.000025;
+    private static final double KP_MIN = 0.0;
+    private static final double KP_MAX = 0.00100;
+    private static final double CONTROL_PERIOD_S = 0.020; // target 50 Hz, actual dt logged
+    private static final long RPM_FAST_NS = 150_000_000L;
+    private static final long RPM_AVERAGE_NS = 500_000_000L;
+    private static final long RPM_HISTORY_MAX_GAP_NS = 300_000_000L;
+    private static final long VOLTAGE_READ_NS = 100_000_000L;
+    private static final long VOLTAGE_MAX_AGE_NS = 500_000_000L;
     private static final double START_POWER = 0.55;
-    private static final double NOMINAL_FREE_RPM = 6000.0;
-    private static final double SHOOTER_KP = 0.00020;
-    private static final double SHOOTER_KI_UP = 0.00006;
-    private static final double SHOOTER_KI_DOWN = 0.00025;
-    private static final double MAX_POSITIVE_INTEGRAL = 0.08;
-    private static final double MAX_NEGATIVE_INTEGRAL = 0.30;
-    private static final double RPM_FILTER_ALPHA = 0.55;
-    private static final double CONTROL_PERIOD_S = 0.040;
-
-    // Shot recovery: anticipate rising RPM near target; taper power before overshoot.
-    // Keep the normal PI gains and steady-speed power calibration unchanged.
-    private static final double RECOVERY_WINDOW_RPM = 200.0;
-    private static final int RECOVERY_LOOKAHEAD_DEFAULT_MS = 80;
-    private static final int RECOVERY_LOOKAHEAD_MIN_MS = 0;
-    private static final int RECOVERY_LOOKAHEAD_MAX_MS = 200;
-    private static final int RECOVERY_LOOKAHEAD_STEP_MS = 10;
-    private int recoveryLookaheadMs = RECOVERY_LOOKAHEAD_DEFAULT_MS;
-    private boolean recoveryTuneLatched = true; // release both buttons before accepting a press
-    private static final double RECOVERY_MAX_LEAD_RPM = 75.0;
-    private static final double RECOVERY_MIN_RISE_RPM_PER_S = 200.0;
     private static final double STARTUP_POWER_RAMP_PER_S = 0.60;
-    private static final double OVERSPEED_COAST_RPM = 130.0;
-    private static final double OVERSPEED_RESUME_RPM = 30.0;
-    private static final double RPM_READY_BAND = 20.0;
-    private static final double RPM_RAW_BAND = 50.0;
+    private static final double OVERSPEED_SAFETY_RPM = 300.0; // exceptional coast only
+    private static final double RPM_READY_BAND = 10.0;
+    private static final double RPM_FAST_READY_BAND = 25.0;
     private static final double RPM_READY_TIME_MS = 350.0;
 
+    // Explicit, empty-shooter calibration: fixed-voltage identification followed
+    // by an independent stop/restart and verification using the normal controller.
+    private static final long CAL_SETTLE_NS = 6_000_000_000L;
+    private static final long CAL_TIMEOUT_NS = 150_000_000_000L; // pre-match maintenance, not during a match
+    private static final long CAL_COAST_TIMEOUT_NS = 15_000_000_000L;
+    private static final long CAL_STOP_STABLE_NS = 500_000_000L;
+    private static final double CAL_TOL_RPM = 5.0;
+    private static final double CAL_STABILITY_RPM = 5.0;
+    private static final double CAL_VOLTS_PER_RPM = 0.0025;
+    private static final double CAL_MIN_V = 2.0;
+    private static final double CAL_MAX_V = 10.0;
+    private static final double CAL_MAX_STEP_V = 0.30;
+
+    // Shared evidence requirements: THREE independent 1-second encoder-count
+    // blocks, with no intervening disturbance. Reset the WHOLE sequence on error.
+    private static final long EVIDENCE_BLOCK_NS = 1_000_000_000L;
+    private static final long EVIDENCE_MAX_GAP_NS = 150_000_000L;
+    private static final int EVIDENCE_BLOCKS = 3;
+    private static final double EVIDENCE_MAX_RPM_RANGE = 20.0; // 500 ms RPM range
+    private static final double EVIDENCE_FAST_DIFF_RPM = 55.0;
+    private static final double EVIDENCE_BLOCK_DIFF_RPM = 12.0;
+    private static final double EVIDENCE_MIN_BATTERY_V = 11.0;
+    private static final double EVIDENCE_MAX_BATTERY_RANGE_V = 0.25;
+    private static final double EVIDENCE_MAX_CURRENT_A = 3.0;
+    private static final double EVIDENCE_MAX_CURRENT_RANGE_A = 0.45;
+
+    // Independent, optional in-match self-calibration. No changes to KP, no
+    // accumulated error from a shot, no negative power, no writes to preferences.
+    private static final boolean LIVE_TRIM_ENABLED = true;
+    private static final long LIVE_QUIET_NS = 3_000_000_000L;
+    private static final long LIVE_AFTER_STEP_NS = 6_000_000_000L;
+    private static final double LIVE_TRIM_DEADBAND_RPM = 5.0;
+    private static final double LIVE_CAPTURE_BAND_RPM = 80.0;
+    private static final double LIVE_MAX_STEP_V = 0.04;
+    private static final double LIVE_MAX_TOTAL_V = 0.20;
+    private static final double LIVE_MIN_TARGET_RPM = 2000.0;
+    private static final double LIVE_MAX_TARGET_RPM = 3000.0;
+
     private double targetRPM = DEFAULT_TARGET_RPM;
+    private double shooterKP = KP_DEFAULT;
+    private double holdingVoltage = DEFAULT_HOLDING_VOLTAGE;
+    private boolean holdingCalibrated = false;
+    private SharedPreferences shooterPreferences;
+    private boolean kpTuneLatched = true;
+    private boolean calButtonLatched = true;
+    private boolean shooterCalArmed = false;
+    private boolean shooterCalActive = false;
+    private enum CalPhase { IDLE, FIXED, COAST, VERIFY }
+    private CalPhase calPhase = CalPhase.IDLE;
+    private double calVoltage, calMeasuredRPM = Double.NaN;
+    private long calStartNs, calPhaseStartNs, calStoppedSinceNs;
+    private int calAdjustments;
+    private final StableRpmEvidence calEvidence = new StableRpmEvidence();
+    private String shooterCalStatus = "7.10 V LOG ESTIMATE - OPTIONAL LB CAL";
+    private String calEvent = "NONE";
+
+    // Live trim belongs only to the current target, and only to this OpMode.
+    private double liveTrimV, liveTrimTarget = DEFAULT_TARGET_RPM;
+    private double liveMeasuredRPM = Double.NaN;
+    private long liveQuietSinceNs, liveLastAdjustmentNs;
+    // Latched at full OpMode loop rate, including button taps shorter than
+    // one 20 ms shooter sample. Cleared only after a control sample consumes it.
+    private boolean interferenceSinceSample;
+    private final StableRpmEvidence liveEvidence = new StableRpmEvidence();
+    private String liveStatus = LIVE_TRIM_ENABLED ? "WAITING" : "DISABLED";
+    private String liveEvent = "NONE";
+
     private double actualRPM = 0;
     private double filteredRPM = 0;
-    private double previousControlRPM = 0;
+    private double averageRPM = Double.NaN;
     private double shooterPower = 0;
-    private double integratedPower = 0;
+    private double shooterBatteryV = Double.NaN;
+    private double shooterCurrentA = Double.NaN;
+    private double requestedShooterV = 0;
+    private long lastVoltageReadNs, lastValidVoltageNs;
     private boolean filterInitialized = false;
     private boolean shooterOn = false;
     private boolean shooterFault = false;
+    private String shooterFaultReason = "";
     private boolean overspeedCoasting = false;
     private boolean rpmInRange = false;
     private boolean rpmReady = false;
     private final ElapsedTime controlTimer = new ElapsedTime();
     private final ElapsedTime spinupTimer = new ElapsedTime();
     private final ElapsedTime stableTimer = new ElapsedTime();
+
+    // Timestamped position history; shared by the short and long RPM estimators.
+    // Using all samples in each window reduces encoder quantization and time jitter.
+    private final long[] rpmHistoryTime = new long[64];
+    private final int[] rpmHistoryPosition = new int[64];
+    private int rpmHistoryHead, rpmHistorySize;
+
+    // Diagnostics never control the gate. One gate press/hold is a shot/burst marker,
+    // not proof that a ball actually passed through the flywheel.
+    private boolean shotTracking, previousGateRequest;
+    private long shotStartNs, shotReleaseNs, shotStableSinceNs;
+    private double shotMinRPM, shotMaxRPM, shotTimeMs = Double.NaN;
+    private double shotTargetRPM;
+    private String shotStatus = "--";
+    private BufferedWriter shooterLog;
+    private long logStartNs, logFlushNs;
+    private String logName = "OFF";
 
     // GATE POSITION DEFAULTS: set GATE_DEFAULT_OPEN to the desired open position.
     // The gate starts CLOSED (0.189) and opens to 0.349 when Y is held.
@@ -213,7 +316,7 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
     private static final RevHubOrientationOnRobot.LogoFacingDirection IMU_LOGO =
             RevHubOrientationOnRobot.LogoFacingDirection.UP;
     private static final RevHubOrientationOnRobot.UsbFacingDirection IMU_USB =
-            RevHubOrientationOnRobot.UsbFacingDirection.FORWARD;
+            RevHubOrientationOnRobot.UsbFacingDirection.BACKWARD;
     private IMU imu;
     private boolean imuInitialized, imuValid;
     private double imuYaw, imuRate;
@@ -329,6 +432,7 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
             if (isStopRequested()) return;
             controlTimer.reset();
             screenTimer.reset();
+            openShooterLog();
             // A held aim button from INIT must be released after START.
             aimNeedsRelease = gamepad1.dpad_right || gamepad2.dpad_right;
             if (aimNeedsRelease) aimStatus = "RELEASE AIM AFTER START";
@@ -344,6 +448,7 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
             }
         } finally {
             stopAllMotors();
+            closeShooterLog();
             restoreDriveZeroBehavior();
             gate.setPosition(GATE_CLOSED);
             if (visionPortal != null) {
@@ -374,6 +479,7 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
         ballPusher.setPower(0);
         gate.setPosition(GATE_CLOSED);
         stick.setPosition(STICK_CLOSED);
+        loadShooterSettings();
         telemetry.setDisplayFormat(Telemetry.DisplayFormat.HTML);
         telemetry.setMsTransmissionInterval(200);
     }
@@ -458,8 +564,10 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
         gate.setPosition(GATE_CLOSED);
         while (!isStarted() && !isStopRequested()) {
             long now = System.nanoTime();
+            // Live voltage is measured even with shooter OFF in INIT.
+            updateShooterVoltage(now);
             // Refresh INIT immediately when the setting changes.
-            if (updateRecoveryLookaheadInInit()) nextDisplayNs = 0;
+            if (updateShooterTuningInInit()) nextDisplayNs = 0;
 
             boolean red = gamepad1.dpad_left || gamepad2.dpad_left;
             boolean blue = gamepad1.dpad_right || gamepad2.dpad_right;
@@ -504,10 +612,22 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
                 nextDisplayNs = now + INIT_DISPLAY_PERIOD_NS;
                 telemetry.clearAll();
                 telemetry.addLine(color("<b>25879 | BEFORE START</b>", "#55BBFF"));
-                telemetry.addLine(color("<b>SHOOTER RECOVERY: " + recoveryLookaheadMs
-                        + " ms (default " + RECOVERY_LOOKAHEAD_DEFAULT_MS + ")</b>", "#51DF99"));
-                telemetry.addLine("X (Square) -10 | B (Circle) +10 ms");
-                telemetry.addLine("Press and release for each step. Release before START.");
+                telemetry.addLine(color(String.format(Locale.US,
+                        "<b>SHOOTER KP: %.6f</b> | X - / B +", shooterKP), "#51DF99"));
+                telemetry.addLine(String.format(Locale.US, "Hold %.3f V @ 2550 RPM | %s",
+                        holdingVoltage, holdingCalibrated ? "CAL SAVED" : "LOG ESTIMATE"));
+                boolean batteryFresh = validShooterVoltage(shooterBatteryV)
+                        && lastValidVoltageNs != 0
+                        && System.nanoTime() - lastValidVoltageNs <= VOLTAGE_MAX_AGE_NS;
+                telemetry.addLine(batteryFresh ? String.format(Locale.US,
+                        "BAT %.2f V | Hold power %.1f%% (auto-compensated)",
+                        shooterBatteryV, 100.0 * Range.clip(holdingVoltage / shooterBatteryV, 0.0, 1.0))
+                        : "BATTERY SENSOR: WAITING / INVALID");
+                telemetry.addLine(color(shooterCalArmed
+                                ? "CAL ARMED: EMPTY / STILL! START, then A"
+                                : "LB arms verified empty-shooter calibration",
+                        shooterCalArmed ? "#FFD166" : "#55BBFF"));
+                telemetry.addLine("Live trim: " + (LIVE_TRIM_ENABLED ? "ON (temporary)" : "OFF"));
                 telemetry.addLine("1. D-pad LEFT = RED | RIGHT = BLUE");
                 telemetry.addLine(color("Alliance: " + (alliance == Alliance.NOT_SELECTED
                                 ? "CHOOSE RED OR BLUE" : alliance.toString()),
@@ -558,25 +678,61 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
         lastB2 = gamepad2.b;
         lastBack1 = gamepad1.back;
         lastBack2 = gamepad2.back;
+        if (isStarted() && !isStopRequested()) saveShooterKP();
     }
 
-    // X/B in INIT changes recovery lookahead one step per button press.
-    // Both gamepads work; release both buttons to arm the next adjustment.
-    private boolean updateRecoveryLookaheadInInit() {
+    // X/B in INIT changes KP one step per button press. LB arms calibration.
+    private boolean updateShooterTuningInInit() {
         boolean decrease = gamepad1.x || gamepad2.x;
         boolean increase = gamepad1.b || gamepad2.b;
+        boolean cal = gamepad1.left_bumper || gamepad2.left_bumper;
+        boolean changed = false;
         if (!decrease && !increase) {
-            recoveryTuneLatched = false;
-            return false;
+            kpTuneLatched = false;
+        } else if (!kpTuneLatched) {
+            kpTuneLatched = true;
+            if (increase != decrease) {
+                shooterKP = Range.clip(shooterKP + (increase ? KP_STEP : -KP_STEP),
+                        KP_MIN, KP_MAX);
+                changed = true;
+            }
         }
-        if (recoveryTuneLatched) return false;
-        recoveryTuneLatched = true;
-        if (increase == decrease) return false; // opposing commands: no change
-        int before = recoveryLookaheadMs;
-        recoveryLookaheadMs = Math.max(RECOVERY_LOOKAHEAD_MIN_MS,
-                Math.min(RECOVERY_LOOKAHEAD_MAX_MS, recoveryLookaheadMs
-                        + (increase ? RECOVERY_LOOKAHEAD_STEP_MS : -RECOVERY_LOOKAHEAD_STEP_MS)));
-        return recoveryLookaheadMs != before;
+        if (!cal) calButtonLatched = false;
+        else if (!calButtonLatched) {
+            calButtonLatched = true;
+            shooterCalArmed = !shooterCalArmed;
+            changed = true;
+        }
+        return changed;
+    }
+
+    private void loadShooterSettings() {
+        try {
+            shooterPreferences = hardwareMap.appContext.getSharedPreferences("helix_shooter_pf_v1", 0);
+            // Only a calibration that passed the full independent restart/verify
+            // sequence is trusted. The older unverified calibration is NOT loaded.
+            double savedVoltage = shooterPreferences.getFloat("holdingVolts2550_v3_verified", -1f);
+            if (finite(savedVoltage) && savedVoltage >= CAL_MIN_V && savedVoltage <= CAL_MAX_V) {
+                holdingVoltage = savedVoltage;
+                holdingCalibrated = true;
+                shooterCalStatus = "CAL VERIFIED & SAVED";
+            }
+            double savedKP = shooterPreferences.getFloat("kp12V", (float) KP_DEFAULT);
+            if (finite(savedKP) && savedKP >= KP_MIN && savedKP <= KP_MAX) {
+                shooterKP = savedKP;
+            }
+        } catch (RuntimeException e) {
+            shooterPreferences = null;
+            shooterCalStatus = "SETTINGS UNAVAILABLE";
+        }
+    }
+
+    private void saveShooterKP() {
+        if (shooterPreferences != null) {
+            try {
+                shooterPreferences.edit().putFloat("kp12V", (float) shooterKP).apply();
+            } catch (RuntimeException ignored) { }
+        }
     }
 
     private double gateOpenPosition() {
@@ -590,7 +746,15 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
 
     private void updateButtons() {
         boolean a = (gamepad1.a && !lastA1) || (gamepad2.a && !lastA2);
-        if (a) { shooterOn = !shooterOn; resetShooterControl(); }
+        if (a) {
+            if (shooterCalActive) {
+                finishShooterCalibration(false, "CAL CANCELLED");
+            } else {
+                shooterOn = !shooterOn;
+                resetShooterControl();
+                if (shooterOn && shooterCalArmed) startShooterCalibration();
+            }
+        }
         lastA1 = gamepad1.a;
         lastA2 = gamepad2.a;
 
@@ -617,12 +781,14 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
             if (gateTrim) changeGateTravel(+1);
             else {
                 targetRPM = Math.min(MAX_TARGET_RPM, targetRPM + RPM_STEP);
+                interferenceSinceSample = true;
                 resetReadiness();
             }
         } else if (downPressed && !up) {
             if (gateTrim) changeGateTravel(-1);
             else {
                 targetRPM = Math.max(MIN_TARGET_RPM, targetRPM - RPM_STEP);
+                interferenceSinceSample = true;
                 resetReadiness();
             }
         }
@@ -676,114 +842,565 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
     private void resetShooterControl() {
         resetReadiness();
         filterInitialized = false;
-        previousControlRPM = 0;
-        integratedPower = 0;
+        rpmHistoryHead = rpmHistorySize = 0;
+        averageRPM = filteredRPM = Double.NaN;
         overspeedCoasting = false;
         shooterFault = false;
+        shooterFaultReason = "";
         controlTimer.reset();
         spinupTimer.reset();
-        if (!shooterOn) {
-            shooterPower = 0;
-            shooter.setPower(0);
-        } else {
-            shooterPower = START_POWER;
-            shooter.setPower(shooterPower);
+        requestedShooterV = 0;
+        shooterPower = 0;
+        liveQuietSinceNs = 0;
+        interferenceSinceSample = true;
+        liveEvidence.reset("SHOOTER TOGGLED");
+        shooter.setPower(0); // normal ramp starts on first control update
+    }
+
+    private boolean gateRequested() {
+        return gamepad1.y || gamepad2.y;
+    }
+
+    private boolean shooterInterference() {
+        // Use both the CURRENT request and the previous gate command, so pressing
+        // Y on the very last sample still invalidates it before any voltage trim.
+        return gateRequested() || gatePushing || gamepad1.x || gamepad2.x
+                || gamepad1.dpad_left || gamepad2.dpad_left
+                || intakeMode != IntakeMode.OFF
+                || gamepad1.b || gamepad2.b
+                || gamepad1.dpad_right || gamepad2.dpad_right
+                || Math.abs(gamepad1.left_stick_y) > DRIVE_DEADBAND
+                || Math.abs(gamepad2.left_stick_y) > DRIVE_DEADBAND
+                || Math.abs(gamepad1.left_stick_x) > DRIVE_DEADBAND
+                || Math.abs(gamepad2.left_stick_x) > DRIVE_DEADBAND
+                || Math.abs(gamepad1.right_stick_x) > DRIVE_DEADBAND
+                || Math.abs(gamepad2.right_stick_x) > DRIVE_DEADBAND;
+    }
+
+    private boolean calibrationInterference() {
+        return shooterInterference() || targetRPM != DEFAULT_TARGET_RPM;
+    }
+
+    private void startShooterCalibration() {
+        shooterCalArmed = false;
+        if (calibrationInterference()) {
+            finishShooterCalibration(false, "CAL CANCELLED: EMPTY / STILL / 2550 RPM");
+            return;
+        }
+        shooterCalActive = true;
+        // Trial voltage is separate from the last saved voltage.
+        calVoltage = Range.clip(holdingVoltage, CAL_MIN_V, CAL_MAX_V);
+        calMeasuredRPM = Double.NaN;
+        calAdjustments = 0;
+        calStartNs = System.nanoTime();
+        beginCalPhase(CalPhase.FIXED, calStartNs, "FIXED_WARMUP");
+        liveEvidence.reset("MANUAL CALIBRATION");
+        liveQuietSinceNs = 0;
+        shooterCalStatus = "CAL: FIXED VOLTAGE - KEEP EMPTY / STILL";
+    }
+
+    private void beginCalPhase(CalPhase phase, long now, String event) {
+        calPhase = phase;
+        calPhaseStartNs = now;
+        calStoppedSinceNs = 0;
+        calEvidence.reset(event);
+        calEvent = event;
+    }
+
+    private void finishShooterCalibration(boolean success, String status) {
+        shooterCalActive = false;
+        calPhase = CalPhase.IDLE;
+        shooterOn = false;
+        shooterPower = requestedShooterV = 0;
+        shooter.setPower(0); // FLOAT, never actively reverse or brake
+        shooterCalStatus = status;
+        calEvent = success ? "VERIFIED" : status;
+        liveEvidence.reset("MANUAL CAL ENDED");
+        liveQuietSinceNs = 0;
+        if (!success) return; // old holdingVoltage and saved preferences untouched
+        holdingVoltage = calVoltage;
+        holdingCalibrated = true;
+        liveTrimV = 0.0;
+        liveTrimTarget = DEFAULT_TARGET_RPM;
+        liveLastAdjustmentNs = 0;
+        boolean saved = false;
+        if (shooterPreferences != null) {
+            try {
+                saved = shooterPreferences.edit()
+                        .putFloat("holdingVolts2550_v3_verified", (float) holdingVoltage)
+                        .putFloat("kp12V", (float) shooterKP).commit();
+            } catch (RuntimeException ignored) { }
+        }
+        shooterCalStatus = saved ? "CAL VERIFIED & SAVED - A TO SHOOT"
+                : "CAL VERIFIED THIS RUN ONLY - A TO SHOOT";
+        calEvent = saved ? "VERIFIED_SAVED" : "VERIFIED_NOT_PERSISTED";
+    }
+
+    // Feedforward uses the persisted 2550 RPM point plus a temporary trim
+    // specific to the CURRENT target (reset when target changes).
+    private double feedforwardVoltage() {
+        return holdingVoltage * targetRPM / DEFAULT_TARGET_RPM
+                + (targetRPM == liveTrimTarget ? liveTrimV : 0.0);
+    }
+
+    // The exact same P+FF calculation is used in match control and verification.
+    private double normalShooterVoltage(double referenceV) {
+        return referenceV + shooterKP * REFERENCE_VOLTAGE * (targetRPM - filteredRPM);
+    }
+
+    // This reusable evidence collector is intentionally independent of the
+    // motor controller. A completed sample is three non-overlapping 1s count
+    // intervals with independently checked RPM/current/battery stability.
+    private static final class StableRpmEvidence {
+        private long blockStartNs, lastNs;
+        private int blockStartPosition, blocks;
+        private double blockSum, blockMin, blockMax;
+        private double rpmMin, rpmMax, batteryMin, batteryMax, currentMin, currentMax;
+        private double lastBlockRPM = Double.NaN, meanRPM = Double.NaN;
+        private String status = "WAITING";
+
+        void reset(String reason) {
+            blockStartNs = lastNs = 0;
+            blocks = 0;
+            blockSum = 0.0;
+            blockMin = rpmMin = batteryMin = currentMin = Double.POSITIVE_INFINITY;
+            blockMax = rpmMax = batteryMax = currentMax = Double.NEGATIVE_INFINITY;
+            lastBlockRPM = meanRPM = Double.NaN;
+            status = reason;
+        }
+
+        StableRpmEvidence() { reset("WAITING"); }
+
+        boolean add(long ns, int pos, double avg, double fast, double battery, double amps) {
+            if (!finite(avg) || !finite(fast) || !finite(battery) || !finite(amps)
+                    || Math.abs(avg - fast) > EVIDENCE_FAST_DIFF_RPM
+                    || battery < EVIDENCE_MIN_BATTERY_V
+                    || amps < 0 || amps > EVIDENCE_MAX_CURRENT_A) {
+                reset("REJECT SENSOR / SPEED / LOAD");
+                return false;
+            }
+            if (lastNs != 0 && (ns <= lastNs || ns - lastNs > EVIDENCE_MAX_GAP_NS)) {
+                reset("REJECT SAMPLE GAP");
+                return false;
+            }
+            lastNs = ns;
+            rpmMin = Math.min(rpmMin, avg);
+            rpmMax = Math.max(rpmMax, avg);
+            batteryMin = Math.min(batteryMin, battery);
+            batteryMax = Math.max(batteryMax, battery);
+            currentMin = Math.min(currentMin, amps);
+            currentMax = Math.max(currentMax, amps);
+            if (rpmMax - rpmMin > EVIDENCE_MAX_RPM_RANGE
+                    || batteryMax - batteryMin > EVIDENCE_MAX_BATTERY_RANGE_V
+                    || currentMax - currentMin > EVIDENCE_MAX_CURRENT_RANGE_A) {
+                reset("REJECT RPM / CURRENT / BATTERY RANGE");
+                return false;
+            }
+            if (blockStartNs == 0) {
+                blockStartNs = ns;
+                blockStartPosition = pos;
+                status = "COLLECTING";
+                return false;
+            }
+            long duration = ns - blockStartNs;
+            if (duration < EVIDENCE_BLOCK_NS) return false;
+            lastBlockRPM = Math.abs((double) (pos - blockStartPosition)) * 60.0e9
+                    / (TICKS_PER_MOTOR_REV * duration);
+            if (Math.abs(lastBlockRPM - avg) > EVIDENCE_BLOCK_DIFF_RPM) {
+                reset("REJECT BLOCK TRANSIENT");
+                return false;
+            }
+            blockMin = Math.min(blockMin, lastBlockRPM);
+            blockMax = Math.max(blockMax, lastBlockRPM);
+            if (blockMax - blockMin > CAL_STABILITY_RPM) {
+                reset("REJECT BLOCK DRIFT");
+                return false;
+            }
+            blocks++;
+            blockSum += lastBlockRPM;
+            meanRPM = blockSum / blocks;
+            blockStartNs = ns;
+            blockStartPosition = pos;
+            status = blocks >= EVIDENCE_BLOCKS ? "ACCEPTED" : "COLLECTING";
+            return blocks >= EVIDENCE_BLOCKS;
+        }
+
+        boolean withinTarget(double target, double tolerance) {
+            return blocks == EVIDENCE_BLOCKS
+                    && blockMin >= target - tolerance && blockMax <= target + tolerance;
         }
     }
 
-    // Software PI speed control with anti-windup and overspeed coast.
-    private void updateShooter() {
-        actualRPM = Math.abs(shooter.getVelocity()) * 60.0 / TICKS_PER_MOTOR_REV;
-
-        if (shooterOn && !shooterFault && spinupTimer.seconds() > 1.5
-                && actualRPM < 100.0 && shooterPower >= 0.50) {
-            shooterFault = true;
-            shooter.setPower(0);
-            shooterPower = 0;
-            resetReadiness();
+    private void updateRPMEstimates(long sampleNs, int position) {
+        if (rpmHistorySize > 0) {
+            int newest = (rpmHistoryHead + rpmHistorySize - 1) % rpmHistoryTime.length;
+            long gap = sampleNs - rpmHistoryTime[newest];
+            if (gap <= 0 || gap > RPM_HISTORY_MAX_GAP_NS) {
+                rpmHistoryHead = rpmHistorySize = 0;
+            }
         }
-        if (!shooterOn || shooterFault || targetRPM <= 0) {
-            shooterPower = 0;
-            integratedPower = 0;
-            previousControlRPM = actualRPM;
-            overspeedCoasting = false;
-            shooter.setPower(0);
+        if (rpmHistorySize == rpmHistoryTime.length) {
+            rpmHistoryHead = (rpmHistoryHead + 1) % rpmHistoryTime.length;
+            rpmHistorySize--;
+        }
+        int tail = (rpmHistoryHead + rpmHistorySize) % rpmHistoryTime.length;
+        rpmHistoryTime[tail] = sampleNs;
+        rpmHistoryPosition[tail] = position;
+        rpmHistorySize++;
+        // Retain the sample immediately at/before the long-window start.
+        while (rpmHistorySize > 1) {
+            int next = (rpmHistoryHead + 1) % rpmHistoryTime.length;
+            if (sampleNs - rpmHistoryTime[next] < RPM_AVERAGE_NS) break;
+            rpmHistoryHead = next;
+            rpmHistorySize--;
+        }
+
+        double fast = estimateRPM(RPM_FAST_NS);
+        averageRPM = estimateRPM(RPM_AVERAGE_NS);
+        filterInitialized = finite(fast);
+        // Raw fallback is only for the initial short-window history fill.
+        // It cannot qualify readiness; the long window must also be valid.
+        filteredRPM = filterInitialized ? fast : actualRPM;
+    }
+
+    // Least-squares slope of cumulative encoder counts vs actual sample time.
+    // No additional hardware reads; handles irregular loop timing, and the
+    // position subtraction (int) also handles normal 32-bit encoder rollover.
+    private double estimateRPM(long windowNs) {
+        if (rpmHistorySize < 3) return Double.NaN;
+        int newest = (rpmHistoryHead + rpmHistorySize - 1) % rpmHistoryTime.length;
+        long newestNs = rpmHistoryTime[newest];
+        int newestPos = rpmHistoryPosition[newest];
+        int first = rpmHistorySize - 1;
+        while (first > 0) {
+            int index = (rpmHistoryHead + first) % rpmHistoryTime.length;
+            if (newestNs - rpmHistoryTime[index] >= windowNs) break;
+            first--;
+        }
+        int firstIndex = (rpmHistoryHead + first) % rpmHistoryTime.length;
+        if (newestNs - rpmHistoryTime[firstIndex] < windowNs) return Double.NaN;
+        int n = rpmHistorySize - first;
+        if (n < 3) return Double.NaN;
+        double sumT = 0, sumP = 0, sumTT = 0, sumTP = 0;
+        for (int k = first; k < rpmHistorySize; k++) {
+            int index = (rpmHistoryHead + k) % rpmHistoryTime.length;
+            double t = (rpmHistoryTime[index] - newestNs) * 1e-9;
+            double pos = (double) (rpmHistoryPosition[index] - newestPos);
+            sumT += t;
+            sumP += pos;
+            sumTT += t * t;
+            sumTP += t * pos;
+        }
+        double denominator = n * sumTT - sumT * sumT;
+        if (denominator <= 0.0) return Double.NaN;
+        return Math.abs((n * sumTP - sumT * sumP) / denominator)
+                * 60.0 / TICKS_PER_MOTOR_REV;
+    }
+
+    private boolean validShooterVoltage(double volts) {
+        return finite(volts) && volts >= 6.0 && volts <= 16.0;
+    }
+
+    private void updateShooterVoltage(long now) {
+        if (lastVoltageReadNs != 0 && now - lastVoltageReadNs < VOLTAGE_READ_NS) return;
+        lastVoltageReadNs = now;
+        try {
+            double volts = readBatteryVoltage();
+            if (validShooterVoltage(volts)) {
+                shooterBatteryV = volts;
+                lastValidVoltageNs = System.nanoTime();
+            }
+        } catch (RuntimeException ignored) { }
+        // Auxiliary sample at 10 Hz; the velocity/count loop remains independent.
+        shooterCurrentA = readShooterAmps();
+    }
+
+    private void failShooter(String reason) {
+        if (shooterCalActive) finishShooterCalibration(false, "CAL FAILED: " + reason);
+        shooterFault = true;
+        shooterFaultReason = reason;
+        shooterPower = requestedShooterV = 0;
+        shooter.setPower(0);
+        resetReadiness();
+    }
+
+    // Manual calibration. No candidate can be saved until the motor has
+    // physically stopped and restarted, then passed independent closed-loop tests.
+    private void updateShooterCalibration(long now, long encoderSampleNs, int position,
+                                          double previousPower, boolean voltageValid) {
+        if (calibrationInterference()) {
+            finishShooterCalibration(false, "CAL CANCELLED: INTERFERENCE");
+            return;
+        }
+        if (now - calStartNs >= CAL_TIMEOUT_NS) {
+            finishShooterCalibration(false, "CAL TIMEOUT - OLD VALUE KEPT");
+            return;
+        }
+        if (calPhase == CalPhase.COAST) {
+            // The motor is commanded OFF throughout this phase. Full stop is
+            // essential; a moving flywheel would not be an independent restart.
+            boolean stopped = filterInitialized && finite(averageRPM)
+                    && Math.abs(averageRPM) < 15.0 && actualRPM < 50.0;
+            if (!stopped) calStoppedSinceNs = 0;
+            else if (calStoppedSinceNs == 0) calStoppedSinceNs = now;
+            if (calStoppedSinceNs != 0 && now - calStoppedSinceNs >= CAL_STOP_STABLE_NS) {
+                spinupTimer.reset();
+                rpmHistoryHead = rpmHistorySize = 0;
+                filterInitialized = false;
+                averageRPM = Double.NaN;
+                filteredRPM = actualRPM; // safe initial reading for the restart
+                beginCalPhase(CalPhase.VERIFY, now, "RESTART_NORMAL_P_FF");
+                shooterCalStatus = "CAL: RESTARTING - VERIFY NORMAL CONTROL";
+            } else if (now - calPhaseStartNs >= CAL_COAST_TIMEOUT_NS) {
+                finishShooterCalibration(false, "CAL FAILED: DID NOT STOP - OLD VALUE KEPT");
+            }
+            return;
+        }
+        if (calPhase != CalPhase.FIXED && calPhase != CalPhase.VERIFY) return;
+        if (now - calPhaseStartNs < CAL_SETTLE_NS) {
+            calEvidence.reset("WARMUP / SETTLING");
+            return;
+        }
+        if (!voltageValid || calVoltage >= 0.98 * shooterBatteryV
+                || previousPower < 0.01 || previousPower >= 0.98
+                || !filterInitialized || Math.abs(actualRPM - filteredRPM) > 90.0) {
+            calEvidence.reset("WAIT VALID UNSATURATED MEASUREMENT");
             return;
         }
 
+        boolean complete = calEvidence.add(encoderSampleNs, position, averageRPM,
+                filteredRPM, shooterBatteryV, shooterCurrentA);
+        if (finite(calEvidence.lastBlockRPM)) calMeasuredRPM = calEvidence.lastBlockRPM;
+        if (!complete) return;
+        calMeasuredRPM = calEvidence.meanRPM;
+        double error = DEFAULT_TARGET_RPM - calMeasuredRPM;
+        if (calEvidence.withinTarget(DEFAULT_TARGET_RPM, CAL_TOL_RPM)) {
+            if (calPhase == CalPhase.VERIFY) {
+                finishShooterCalibration(true, "CAL VERIFIED");
+            } else {
+                beginCalPhase(CalPhase.COAST, now, "FIXED_PASS_COAST");
+                shooterCalStatus = "CAL: COASTING TO STOP - WILL RESTART";
+            }
+            return;
+        }
+        // A fixed-voltage error needs only the motor's estimated V/RPM slope.
+        // With P active, add the P gain to estimate the necessary FF correction.
+        double voltsPerRPM = CAL_VOLTS_PER_RPM
+                + (calPhase == CalPhase.VERIFY ? shooterKP * REFERENCE_VOLTAGE : 0.0);
+        // If a mean is near zero but one block narrowly missed the band, gather
+        // more evidence instead of perturbing a valid voltage.
+        if (Math.abs(error) < 2.0) {
+            calEvidence.reset("RECHECK NEAR TARGET");
+            calEvent = "RECHECK_NEAR_TARGET";
+            return;
+        }
+        double next = Range.clip(calVoltage + Range.clip(error * voltsPerRPM,
+                -CAL_MAX_STEP_V, CAL_MAX_STEP_V), CAL_MIN_V, CAL_MAX_V);
+        if (Math.abs(next - calVoltage) < 0.0001) {
+            finishShooterCalibration(false, "CAL LIMIT - OLD VALUE KEPT");
+            return;
+        }
+        calVoltage = next;
+        calAdjustments++;
+        if (calPhase == CalPhase.VERIFY) {
+            // Each verification correction requires another fully independent restart.
+            beginCalPhase(CalPhase.COAST, now, "VERIFY_ADJUST_COAST");
+            shooterCalStatus = "CAL: CORRECTED - COAST / RESTART";
+        } else {
+            beginCalPhase(CalPhase.FIXED, now, "FIXED_ADJUST");
+            shooterCalStatus = "CAL: FIXED VOLTAGE - SETTLING";
+        }
+    }
+
+    // Separate, conservative online feedforward learning. NEVER changes KP or
+    // persists a new voltage. No learning unless the complete window is quiet.
+    private void updateLiveTrim(long now, long encoderSampleNs, int position,
+                                double previousPower, boolean voltageValid,
+                                boolean interferenceLatched) {
+        if (targetRPM != liveTrimTarget) {
+            liveTrimTarget = targetRPM;
+            liveTrimV = 0.0;
+            liveMeasuredRPM = Double.NaN;
+            liveLastAdjustmentNs = 0;
+            liveQuietSinceNs = 0;
+            liveEvidence.reset("TARGET CHANGED");
+            liveEvent = "TARGET_RESET";
+        }
+        if (!LIVE_TRIM_ENABLED || !shooterOn || shooterFault || shooterCalActive
+                || overspeedCoasting || targetRPM < LIVE_MIN_TARGET_RPM
+                || targetRPM > LIVE_MAX_TARGET_RPM) {
+            liveQuietSinceNs = 0;
+            liveEvidence.reset("DISABLED / OFF / CAL");
+            liveStatus = !LIVE_TRIM_ENABLED ? "DISABLED" : "PAUSED";
+            return;
+        }
+        // Discard everything on any commanded interference, including an
+        // attempted dry fire. Uncommanded impacts are detected via speed/current.
+        boolean disturbed = interferenceLatched || shooterInterference()
+                || !voltageValid || shooterBatteryV < EVIDENCE_MIN_BATTERY_V
+                || !finite(shooterCurrentA) || shooterCurrentA < 0
+                || shooterCurrentA > EVIDENCE_MAX_CURRENT_A
+                || !filterInitialized || !finite(averageRPM)
+                || Math.abs(targetRPM - averageRPM) > LIVE_CAPTURE_BAND_RPM
+                || Math.abs(filteredRPM - averageRPM) > EVIDENCE_FAST_DIFF_RPM
+                || Math.abs(actualRPM - filteredRPM) > 90.0
+                || previousPower < 0.01 || previousPower >= 0.98;
+        if (disturbed) {
+            if (liveQuietSinceNs != 0 || liveEvidence.blocks > 0) liveEvent = "DISCARD_INTERFERENCE";
+            liveQuietSinceNs = 0;
+            liveEvidence.reset("INTERFERENCE");
+            liveStatus = "PAUSED - INTERFERENCE / RECOVERY";
+            return;
+        }
+        if (liveQuietSinceNs == 0) liveQuietSinceNs = now;
+        if (spinupTimer.seconds() < CAL_SETTLE_NS / 1.0e9
+                || now - liveQuietSinceNs < LIVE_QUIET_NS
+                || (liveLastAdjustmentNs != 0 && now - liveLastAdjustmentNs < LIVE_AFTER_STEP_NS)) {
+            liveEvidence.reset("QUIET / SETTLING");
+            liveStatus = "WAIT QUIET / SETTLE";
+            return;
+        }
+        boolean complete = liveEvidence.add(encoderSampleNs, position, averageRPM,
+                filteredRPM, shooterBatteryV, shooterCurrentA);
+        liveStatus = liveEvidence.status;
+        if (!complete) {
+            if (liveEvidence.status.startsWith("REJECT")) {
+                liveQuietSinceNs = 0;
+                liveEvent = "DISCARD_WINDOW";
+            }
+            return;
+        }
+        liveMeasuredRPM = liveEvidence.meanRPM;
+        double error = targetRPM - liveMeasuredRPM;
+        if (Math.abs(error) <= LIVE_TRIM_DEADBAND_RPM) {
+            liveEvent = "ACCEPT_NO_CHANGE";
+            liveStatus = "ON TARGET";
+            liveEvidence.reset("ON TARGET");
+            return;
+        }
+        // Estimate required FF correction from both motor slope and P gain.
+        // Apply just half of it, hard-limited to 40 mV once per quiet evidence
+        // window, and at most 200 mV overall. There is no per-loop integrator.
+        double step = Range.clip(0.5 * error
+                        * (CAL_VOLTS_PER_RPM + shooterKP * REFERENCE_VOLTAGE),
+                -LIVE_MAX_STEP_V, LIVE_MAX_STEP_V);
+        double next = Range.clip(liveTrimV + step, -LIVE_MAX_TOTAL_V, LIVE_MAX_TOTAL_V);
+        double baseV = holdingVoltage * targetRPM / DEFAULT_TARGET_RPM;
+        // Reject, rather than force-clamp across an unsafe discontinuity.
+        if (baseV + next < CAL_MIN_V
+                || baseV + next > Math.min(CAL_MAX_V, shooterBatteryV * 0.95)
+                || Math.abs(next - liveTrimV) > LIVE_MAX_STEP_V + 1e-9
+                || Math.abs(next - liveTrimV) < 0.0001) {
+            liveEvent = "TRIM_LIMIT";
+            liveStatus = "TRIM LIMIT - CHECK CAL";
+            liveEvidence.reset("TRIM LIMIT");
+            liveLastAdjustmentNs = now;
+            return;
+        }
+        liveTrimV = next;
+        liveLastAdjustmentNs = now;
+        liveQuietSinceNs = 0;
+        liveEvent = "TRIM_APPLIED";
+        liveStatus = "TRIM APPLIED - SETTLING";
+        liveEvidence.reset("TRIM APPLIED");
+    }
+
+    // Normal controller: V = V_hold(target) + KP*12V*(target-fastRPM).
+    // Clamp the duty cycle to [0, 1]. Never request negative power.
+    private void updateShooter() {
+        // Observe commands every OpMode iteration, even if not yet time for
+        // another encoder/control sample. Cancel explicit calibration immediately.
+        if (shooterInterference()) interferenceSinceSample = true;
+        if (shooterCalActive && calibrationInterference()) {
+            finishShooterCalibration(false, "CAL CANCELLED: INTERFERENCE");
+        }
         double elapsed = controlTimer.seconds();
         if (elapsed < CONTROL_PERIOD_S) return;
         controlTimer.reset();
-        double dt = Range.clip(elapsed, 0.01, 0.15);
+        boolean interferenceLatched = interferenceSinceSample;
+        interferenceSinceSample = false;
 
-        // Use consecutive controller samples, not repeated reads inside the main loop.
-        double riseRateRPM = filterInitialized
-                ? (actualRPM - previousControlRPM) / elapsed : 0.0;
-        previousControlRPM = actualRPM;
-        if (!filterInitialized) {
-            filteredRPM = actualRPM;
-            filterInitialized = true;
+        long sampleStartNs = System.nanoTime();
+        double previousPower = shooterPower;
+        double rawTicksPerSec = Double.NaN;
+        int position = 0;
+        boolean measurementValid = false;
+        long encoderSampleNs = sampleStartNs;
+        try {
+            rawTicksPerSec = shooter.getVelocity();
+            long encoderReadStartNs = System.nanoTime();
+            position = shooter.getCurrentPosition();
+            long encoderReadEndNs = System.nanoTime();
+            // Midpoint of the encoder position transaction, rather than loop time.
+            encoderSampleNs = encoderReadStartNs + (encoderReadEndNs - encoderReadStartNs) / 2;
+            measurementValid = finite(rawTicksPerSec);
+        } catch (RuntimeException ignored) { }
+        long now = System.nanoTime();
+        if (measurementValid) {
+            actualRPM = Math.abs(rawTicksPerSec) * 60.0 / TICKS_PER_MOTOR_REV;
+            updateRPMEstimates(encoderSampleNs, position);
         } else {
-            filteredRPM += RPM_FILTER_ALPHA * (actualRPM - filteredRPM);
+            actualRPM = averageRPM = filteredRPM = Double.NaN;
+            filterInitialized = false;
+            rpmHistoryHead = rpmHistorySize = 0;
+        }
+        updateShooterVoltage(now);
+        boolean voltageValid = validShooterVoltage(shooterBatteryV)
+                && lastValidVoltageNs != 0
+                && System.nanoTime() - lastValidVoltageNs <= VOLTAGE_MAX_AGE_NS;
+
+        // Calibration/learning require a successful most-recent voltage
+        // transaction, not only a still-usable cached voltage for motor control.
+        boolean evidenceVoltageValid = voltageValid
+                && lastValidVoltageNs >= lastVoltageReadNs
+                && System.nanoTime() - lastVoltageReadNs <= EVIDENCE_MAX_GAP_NS;
+        if (shooterOn && !shooterFault && targetRPM > 0) {
+            if (!measurementValid) failShooter("ENCODER READ FAULT");
+            else if (!voltageValid) failShooter("BATTERY SENSOR FAULT");
+            else if (spinupTimer.seconds() > 1.5
+                    && actualRPM < 100.0 && previousPower >= 0.50) {
+                failShooter("ENCODER / SPIN FAULT");
+            }
         }
 
-        // After a shot the filter lags behind the rising raw RPM. Near target,
-        // use the faster of the two readings to avoid continuing to add power.
-        boolean recoveringNearTarget = actualRPM >= targetRPM - RECOVERY_WINDOW_RPM
-                && actualRPM > filteredRPM && riseRateRPM > RECOVERY_MIN_RISE_RPM_PER_S;
-        double recoveryLeadRPM = recoveringNearTarget
-                ? Range.clip((riseRateRPM - RECOVERY_MIN_RISE_RPM_PER_S)
-                             * (recoveryLookaheadMs / 1000.0), 0.0, RECOVERY_MAX_LEAD_RPM)
-                : 0.0;
-        // React immediately if raw RPM reaches/exceeds the target too.
-        double controlRPM = recoveringNearTarget || actualRPM >= targetRPM
-                ? Math.max(filteredRPM, actualRPM) : filteredRPM;
-        double error = targetRPM - controlRPM;
-        // Bounded derivative-on-measurement damping; no active reverse braking.
-        double proportionalError = error - recoveryLeadRPM;
-        double feedForward = Range.clip(START_POWER
-                        + (targetRPM - DEFAULT_TARGET_RPM) / NOMINAL_FREE_RPM,
-                0.0, 1.0);
-        double upperLimit = Range.clip(START_POWER
-                        + spinupTimer.seconds() * STARTUP_POWER_RAMP_PER_S,
-                START_POWER, 1.0);
-
-        if (!overspeedCoasting &&
-                (filteredRPM > targetRPM + OVERSPEED_COAST_RPM
-                        || actualRPM > targetRPM + 220.0)) {
+        if (shooterCalActive && calibrationInterference()) {
+            finishShooterCalibration(false, "CAL CANCELLED: INTERFERENCE");
+        }
+        overspeedCoasting = false;
+        requestedShooterV = 0;
+        if (!shooterOn || shooterFault || targetRPM <= 0) {
+            if (shooterCalActive) finishShooterCalibration(false, "CAL CANCELLED");
+            shooterPower = 0;
+        } else if (actualRPM > Math.min(MAX_TARGET_RPM + 100.0,
+                targetRPM + OVERSPEED_SAFETY_RPM)) {
+            // Exceptional guard, not a regular overshoot controller.
             overspeedCoasting = true;
-            integratedPower = Range.clip(
-                    Math.min(integratedPower, 0.0) - 0.03,
-                    -MAX_NEGATIVE_INTEGRAL, 0.0);
+            shooterPower = 0;
+            if (shooterCalActive) {
+                finishShooterCalibration(false, "CAL FAILED: OVERSPEED - OLD VALUE KEPT");
+            }
+        } else {
+            if (shooterCalActive) {
+                updateShooterCalibration(now, encoderSampleNs, position, previousPower, evidenceVoltageValid);
+            }
+            // Explicit calibration in COAST must hold power at zero. When VERIFY
+            // begins, use the same normal P+FF law and startup ramp as the match.
+            if (shooterOn && (!shooterCalActive || calPhase != CalPhase.COAST)) {
+                requestedShooterV = shooterCalActive
+                        ? (calPhase == CalPhase.FIXED ? calVoltage : normalShooterVoltage(calVoltage))
+                        : normalShooterVoltage(feedforwardVoltage());
+                double upperLimit = Range.clip(START_POWER
+                        + spinupTimer.seconds() * STARTUP_POWER_RAMP_PER_S, START_POWER, 1.0);
+                shooterPower = Range.clip(requestedShooterV / shooterBatteryV, 0.0, upperLimit);
+            } else shooterPower = 0;
         }
-        if (overspeedCoasting
-                && filteredRPM <= targetRPM + OVERSPEED_RESUME_RPM
-                && actualRPM <= targetRPM + 80.0) {
-            overspeedCoasting = false;
-        }
-        if (overspeedCoasting) {
-            shooterPower = 0.0; // FLOAT: coast; does not actively brake.
-            shooter.setPower(0.0);
-            return;
-        }
-
-        if (error < -50.0) {
-            integratedPower = Math.min(integratedPower, 0.0);
-        }
-        double preliminary = feedForward + SHOOTER_KP * proportionalError + integratedPower;
-        // Do not accumulate extra integral power while RPM is rapidly recovering.
-        // Resume normal integration as soon as the flywheel is no longer rising fast.
-        if (!recoveringNearTarget && error > 0.0 && error < 180.0
-                && preliminary < upperLimit) {
-            integratedPower += SHOOTER_KI_UP * error * dt;
-        } else if (error < 0.0 && preliminary > 0.0) {
-            integratedPower += SHOOTER_KI_DOWN * error * dt;
-        }
-        integratedPower = Range.clip(integratedPower,
-                -MAX_NEGATIVE_INTEGRAL, MAX_POSITIVE_INTEGRAL);
-        shooterPower = Range.clip(feedForward + SHOOTER_KP * proportionalError
-                + integratedPower, 0.0, upperLimit);
+        // Learn AFTER calculating this cycle's output. A new trim applies on the
+        // next control sample, so telemetry/log distinguish the change from power.
+        updateLiveTrim(now, encoderSampleNs, position, previousPower, evidenceVoltageValid, interferenceLatched);
         shooter.setPower(shooterPower);
+        updateShotDiagnostics(now);
+        logShooterSample(now, sampleStartNs, encoderSampleNs, elapsed, rawTicksPerSec, position,
+                measurementValid, previousPower, voltageValid);
     }
 
     private void updateShooterStatus() {
@@ -791,28 +1408,132 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
             resetReadiness();
             return;
         }
-        boolean inBandNow = Math.abs(filteredRPM - targetRPM) <= RPM_READY_BAND
-                && Math.abs(actualRPM - targetRPM) <= RPM_RAW_BAND;
+        boolean inBandNow = !shooterCalActive && !overspeedCoasting
+                && filterInitialized && finite(averageRPM)
+                && Math.abs(averageRPM - targetRPM) <= RPM_READY_BAND
+                && Math.abs(filteredRPM - targetRPM) <= RPM_FAST_READY_BAND;
         if (inBandNow && !rpmInRange) stableTimer.reset();
         rpmInRange = inBandNow;
         rpmReady = inBandNow && stableTimer.milliseconds() >= RPM_READY_TIME_MS;
     }
 
     private String rpmWaitReason() {
+        if (shooterFault) return shooterFaultReason;
         if (!shooterOn) return "OFF";
-        if (shooterFault) return "ENCODER / SPIN FAULT";
+        if (shooterCalActive) return "CALIBRATING - NO BALLS";
         if (targetRPM <= 0) return "TARGET 0";
         if (overspeedCoasting) return "OVERSPEED - COAST";
         if (rpmReady) return "READY";
-        if (!filterInitialized) return "WAITING FOR FIRST RPM SAMPLE";
-        if (!finite(actualRPM) || !finite(filteredRPM)) return "INVALID RPM";
-        if (Math.abs(filteredRPM - targetRPM) > RPM_READY_BAND) {
-            return filteredRPM < targetRPM ? "BELOW TARGET" : "ABOVE TARGET";
+        if (!filterInitialized || !finite(averageRPM)) return "WAITING FOR RPM AVERAGE";
+        if (Math.abs(averageRPM - targetRPM) > RPM_READY_BAND) {
+            return averageRPM < targetRPM ? "BELOW TARGET" : "ABOVE TARGET";
         }
-        if (Math.abs(actualRPM - targetRPM) > RPM_RAW_BAND) return "RAW RPM OUTSIDE BAND";
+        if (Math.abs(filteredRPM - targetRPM) > RPM_FAST_READY_BAND) return "FAST RPM OUTSIDE BAND";
         if (rpmInRange) return String.format(Locale.US, "STABILIZING %.0f/%.0f ms",
                 stableTimer.milliseconds(), RPM_READY_TIME_MS);
         return "WAITING FOR RPM";
+    }
+
+    private void updateShotDiagnostics(long now) {
+        boolean gate = gateRequested();
+        if (gate && !previousGateRequest && shooterOn && !shooterFault
+                && !shooterCalActive && finite(actualRPM)) {
+            shotTracking = true;
+            shotStartNs = now;
+            shotReleaseNs = shotStableSinceNs = 0;
+            shotMinRPM = shotMaxRPM = actualRPM;
+            shotTargetRPM = targetRPM;
+            shotTimeMs = Double.NaN;
+            shotStatus = "TRACKING";
+        }
+        previousGateRequest = gate;
+        if (!shotTracking) return;
+        if (!shooterOn || shooterFault || !finite(actualRPM) || targetRPM != shotTargetRPM) {
+            shotStatus = "INTERRUPTED";
+            shotTracking = false;
+            return;
+        }
+        shotMinRPM = Math.min(shotMinRPM, actualRPM);
+        shotMaxRPM = Math.max(shotMaxRPM, actualRPM);
+        if (gate) return; // held Y = whole burst
+        if (shotReleaseNs == 0) shotReleaseNs = now;
+        boolean within = filterInitialized && finite(averageRPM)
+                && Math.abs(averageRPM - shotTargetRPM) <= RPM_READY_BAND
+                && Math.abs(filteredRPM - shotTargetRPM) <= RPM_FAST_READY_BAND;
+        if (!within) shotStableSinceNs = 0;
+        else if (shotStableSinceNs == 0) shotStableSinceNs = now;
+        if (shotStableSinceNs != 0 && now - shotStableSinceNs >= 350_000_000L) {
+            shotTimeMs = (shotStableSinceNs - shotReleaseNs) / 1.0e6;
+            shotStatus = "SETTLED";
+            shotTracking = false;
+        } else if (now - shotReleaseNs >= 3_000_000_000L) {
+            shotStatus = "NOT SETTLED (3s)";
+            shotTracking = false;
+        }
+    }
+
+    private void openShooterLog() {
+        try {
+            File dir = hardwareMap.appContext.getExternalFilesDir("shooterLogs");
+            if (dir == null || (!dir.exists() && !dir.mkdirs())) {
+                logName = "LOG UNAVAILABLE";
+                return;
+            }
+            File file = new File(dir, "Shooter_" + System.currentTimeMillis() + ".csv");
+            shooterLog = new BufferedWriter(new FileWriter(file), 32768);
+            shooterLog.write("time_ms,loop_dt_ms,read_ms,raw_ticks_s,encoder_count,encoder_valid,"
+                    + "raw_rpm,fast_rpm,average_rpm,target_rpm,previous_power,new_power,"
+                    + "battery_v,voltage_valid,voltage_age_ms,current_a,holding_v,requested_v,kp_12v,"
+                    + "shooter_on,fault,calibrating,cal_voltage,gate_request,previous_gate_command,coast,"
+                    + "encoder_sample_ms,fast_estimate_valid,"
+                    + "cal_phase,cal_event,cal_evidence_status,cal_blocks,cal_measured_rpm,cal_adjustments,"
+                    + "live_trim_v,live_status,live_event,live_blocks,live_measured_rpm,reference_v\n");
+            logStartNs = logFlushNs = System.nanoTime();
+            logName = file.getName();
+        } catch (IOException | RuntimeException e) {
+            closeShooterLog();
+            logName = "LOG UNAVAILABLE";
+        }
+    }
+
+    private void logShooterSample(long now, long sampleStart, long encoderSampleNs, double elapsed,
+                                  double rawTicks, int position, boolean measurementValid,
+                                  double previousPower, boolean voltageValid) {
+        if (shooterLog == null) return;
+        try {
+            shooterLog.write(((now - logStartNs) / 1.0e6) + "," + (elapsed * 1000)
+                    + "," + ((now - sampleStart) / 1.0e6) + "," + rawTicks + "," + position
+                    + "," + measurementValid + "," + actualRPM + "," + filteredRPM + ","
+                    + averageRPM + "," + targetRPM + "," + previousPower + "," + shooterPower
+                    + "," + shooterBatteryV + "," + voltageValid + ","
+                    + (lastValidVoltageNs == 0 ? -1 : (System.nanoTime() - lastValidVoltageNs) / 1.0e6)
+                    + "," + shooterCurrentA + "," + holdingVoltage + "," + requestedShooterV + "," + shooterKP + ","
+                    + shooterOn + "," + shooterFault + "," + shooterCalActive + "," + calVoltage
+                    + "," + gateRequested() + "," + gatePushing + "," + overspeedCoasting
+                    + "," + (measurementValid ? (encoderSampleNs - logStartNs) / 1.0e6 : Double.NaN)
+                    + "," + filterInitialized
+                    + "," + calPhase + "," + calEvent + "," + calEvidence.status
+                    + "," + calEvidence.blocks + "," + calMeasuredRPM + "," + calAdjustments
+                    + "," + liveTrimV + "," + liveStatus + "," + liveEvent
+                    + "," + liveEvidence.blocks + "," + liveMeasuredRPM + "," + feedforwardVoltage() + "\n");
+            // Events are emitted once (phase/status persist separately).
+            calEvent = "NONE";
+            liveEvent = "NONE";
+            if (now - logFlushNs >= 1_000_000_000L) {
+                shooterLog.flush();
+                logFlushNs = now;
+            }
+        } catch (IOException | RuntimeException e) {
+            closeShooterLog();
+            logName = "LOG WRITE FAILED";
+        }
+    }
+
+    private void closeShooterLog() {
+        if (shooterLog != null) {
+            try { shooterLog.close(); } catch (IOException ignored) { }
+            shooterLog = null;
+        }
     }
 
     private void updateIntakeAndServos() {
@@ -1561,8 +2282,10 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
     private void updateDashboard() {
         if (screenTimer.milliseconds() < 200) return;
         screenTimer.reset();
-        double volts = readBatteryVoltage();
-        double amps = detailsPage ? readShooterAmps() : Double.NaN;
+        double volts = lastValidVoltageNs != 0
+                && System.nanoTime() - lastValidVoltageNs <= VOLTAGE_MAX_AGE_NS
+                ? shooterBatteryV : Double.NaN;
+        double amps = detailsPage ? shooterCurrentA : Double.NaN;
         String reason = rpmWaitReason();
         String stateColor = rpmReady ? "#51DF99"
                 : shooterFault ? "#FF5964" : shooterOn ? "#FFD166" : "#9BA9BB";
@@ -1577,8 +2300,18 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
         telemetry.addLine(color("<b>25879 | " + alliance + "</b>", "#55BBFF"));
         telemetry.addLine(color("<big><b>" + (rpmReady ? "READY TO SHOOT"
                 : shooterOn ? reason : "SHOOTER OFF") + "</b></big>", stateColor));
-        telemetry.addLine(mono(String.format(Locale.US, "RPM %.0f / %.0f | ERR %+.0f",
-                actualRPM, targetRPM, actualRPM - targetRPM)));
+        telemetry.addLine(mono(String.format(Locale.US, "AVG RPM %s / %.0f | RAW %s",
+                finite(averageRPM) ? String.format(Locale.US, "%.0f", averageRPM) : "--",
+                targetRPM, finite(actualRPM) ? String.format(Locale.US, "%.0f", actualRPM) : "--")));
+        if (shooterCalActive) {
+            telemetry.addLine(shooterCalStatus);
+            telemetry.addLine(String.format(Locale.US, "CAL %s %.3f V | %s RPM | blocks %d/3",
+                    calPhase, calVoltage, finite(calMeasuredRPM) ? String.format(Locale.US, "%.1f", calMeasuredRPM) : "--",
+                    calEvidence.blocks));
+            telemetry.addLine(calEvidence.status + " | A CANCELS | keep clear");
+        } else if (!shooterOn || detailsPage) {
+            telemetry.addLine(shooterCalStatus);
+        }
         addVisionTelemetry(detailsPage);
         telemetry.addLine("INTAKE " + intakeStatusText() + " " + intakeCountdownText()
                 + " | GATE " + status(gatePushing, "OPEN", "CLOSED")
@@ -1586,12 +2319,25 @@ public class AndroidNewMecanumDriveDual extends LinearOpMode {
         telemetry.addLine(mono(String.format(Locale.US, "PWR %.0f%% | BAT %sV ",
                 shooterPower * 100, fmt(volts, 1))) + color(batteryState, batteryColor));
         if (detailsPage) {
-            telemetry.addLine(mono(String.format(Locale.US, "Filtered %.1f | I-term %+.4f | %sA",
-                    filteredRPM, integratedPower, fmt(amps, 1))));
+            telemetry.addLine(mono(String.format(Locale.US, "Fast %.1f | KP %.6f | %sA",
+                    filteredRPM, shooterKP, fmt(amps, 1))));
+            telemetry.addLine(mono(String.format(Locale.US, "Hold %.3fV@2550 | FF %.3fV | Cmd %.3fV",
+                    holdingVoltage, feedforwardVoltage(), requestedShooterV)));
+            telemetry.addLine(mono(String.format(Locale.US, "Live trim %+.3fV | %s | blocks %d/3",
+                    liveTrimV, liveStatus, liveEvidence.blocks)));
+            if (finite(liveMeasuredRPM)) telemetry.addLine(String.format(Locale.US,
+                    "Last accepted quiet RPM: %.1f", liveMeasuredRPM));
+            if (!shotStatus.equals("--")) {
+                telemetry.addLine(mono(String.format(Locale.US,
+                        "Gate/burst min %.0f max %.0f OS %+.0f | %s",
+                        shotMinRPM, shotMaxRPM, Math.max(0, shotMaxRPM - shotTargetRPM), shotStatus)));
+                if (finite(shotTimeMs)) telemetry.addLine(String.format(Locale.US,
+                        "Stable recovery after Y release: %.0f ms", shotTimeMs));
+            }
+            telemetry.addLine("CSV: " + logName);
             telemetry.addLine(mono(String.format(Locale.US,
-                    "Ready: +/-%.0f filtered, +/-%.0f raw, %.0f ms",
-                    RPM_READY_BAND, RPM_RAW_BAND, RPM_READY_TIME_MS)));
-            telemetry.addLine("Shooter recovery lookahead: " + recoveryLookaheadMs + " ms");
+                    "Ready: +/-%.0f avg, +/-%.0f fast, %.0f ms",
+                    RPM_READY_BAND, RPM_FAST_READY_BAND, RPM_READY_TIME_MS)));
             telemetry.addLine(mono(String.format(Locale.US, "Gate open %.3f | travel %.3f",
                     gateOpenPosition(), gateTravel)));
             telemetry.addLine(mono(String.format(Locale.US,
