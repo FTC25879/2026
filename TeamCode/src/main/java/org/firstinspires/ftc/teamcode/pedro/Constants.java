@@ -20,8 +20,8 @@ import org.firstinspires.ftc.teamcode.config.RobotConfig;
 public final class Constants {
     private Constants() {}
 
-    // Backward-compatible names for the DriveEncoderCheck/localizer from earlier ZIP.
-    public static final RevHubOrientationOnRobot HUB_ORIENTATION = RobotConfig.HUB_ORIENTATION;
+    // Legacy fields retained for source compatibility ONLY; Pedro localizer reads the saved profile.
+    public static final RevHubOrientationOnRobot HUB_ORIENTATION = DriveCalibrationProfile.ORIENTATION;
     public static int ENCODER_FL_SIGN = RobotConfig.ENCODER_FL_SIGN;
     public static int ENCODER_FR_SIGN = RobotConfig.ENCODER_FR_SIGN;
     public static int ENCODER_BL_SIGN = RobotConfig.ENCODER_BL_SIGN;
@@ -29,7 +29,7 @@ public final class Constants {
     public static double FORWARD_TICKS_PER_INCH = RobotConfig.FORWARD_TICKS_PER_INCH;
     public static double STRAFE_TICKS_PER_INCH = RobotConfig.STRAFE_TICKS_PER_INCH;
 
-    // REPLACE ONLY THIS BLOCK with Mecanum AutoTune output when ready.
+    // Motor names and motor directions: edit RobotConfig, NOT this mapping.
     public static MecanumConfig drivetrainConfig = new MecanumConfig(c -> {
         c.frontLeftName.set(RobotConfig.FRONT_LEFT);
         c.frontRightName.set(RobotConfig.FRONT_RIGHT);
@@ -40,6 +40,10 @@ public final class Constants {
         c.backLeftDirection.set(RobotConfig.BL_DIRECTION);
         c.backRightDirection.set(RobotConfig.BR_DIRECTION);
     });
+
+    // Replace with the ID on FTC Drive Calibration PASS screen AFTER a successful Foresight run.
+    // A new drive calibration invalidates the old Foresight settings.
+    public static final String FORESIGHT_CALIBRATION_ID = "NOT_TUNED";
 
     // UNVERIFIED INITIAL VALUES. REPLACE THIS BLOCK with Foresight AutoTune output.
     public static ForesightConfig foresightConfig = new ForesightConfig(c -> {
@@ -58,15 +62,29 @@ public final class Constants {
         c.maxPathSpeed.set(0.25);  // Low power until actual tuning
     });
 
+    public static void requireForesightCalibration() {
+        DriveCalibrationProfile profile = DriveCalibrationProfile.load();
+        if (!profile.id.equals(FORESIGHT_CALIBRATION_ID))
+            throw new IllegalStateException("Foresight not tuned for profile " + profile.id
+                    + ". Run Foresight Tuner, paste generated config and matching profile ID.");
+    }
+
+    public static Foresight createMeasuredAlgorithm() {
+        requireForesightCalibration();
+        return new Foresight(foresightConfig);
+    }
+
     public static Follower create(HardwareMap map) {
+        requireForesightCalibration();
         return create(map, new Mecanum(map, drivetrainConfig));
     }
 
     /** Reuses Robot.drive so only one driver issues power to the same motors. */
     public static Follower create(HardwareMap map, Mecanum drive) {
+        requireForesightCalibration();
         return new Follower(
                 new MecanumIMULocalizer(map, drivetrainConfig),
                 drive,
-                new Foresight(foresightConfig));
+                createMeasuredAlgorithm());
     }
 }

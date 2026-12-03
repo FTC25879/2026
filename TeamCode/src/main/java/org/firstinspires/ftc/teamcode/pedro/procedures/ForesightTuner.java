@@ -12,6 +12,7 @@ import com.pedropathing.utils.Angle;
 import com.pedropathing.utils.Utils;
 import com.qualcomm.robotcore.hardware.HardwareMap;
 import com.qualcomm.robotcore.util.ElapsedTime;
+import org.firstinspires.ftc.teamcode.pedro.DriveCalibrationProfile;
 
 import java.util.*;
 import java.util.function.Function;
@@ -31,19 +32,27 @@ public class ForesightTuner extends Procedure {
 
     @Override
     public void run() throws InterruptedException {
+        final String profileId = DriveCalibrationProfile.load().id;
         Inputs distanceInput = inputs("Distance", "The distance to drive in inches for the Max Achievable Forward and Strafe Identifiers");
         Inputs.Field<Double> distance = distanceInput.d("Distance").withDefault(48.0);
         awaitInputs(distanceInput);
+        if (!Double.isFinite(distance.get()) || distance.get() < 15 || distance.get() > 72) abort("Use 15–72 inches with sufficient clear space.");
 
         double forwardVelocity = step(new ForwardVelocity(localizerFunction, drivetrainFunction, distance.get()));
         double strafeVelocity = step(new StrafeVelocity(localizerFunction, drivetrainFunction, distance.get()));
+        measured("Max Forward Velocity", "max velocity", forwardVelocity, true);
+        measured("Max Strafe Velocity", "max velocity", strafeVelocity, true);
 
         Inputs velocityInput = inputs("Velocity", "The velocity to drive to in inches for the Max Achievable Forward and Strafe Deceleration Identifiers");
         Inputs.Field<Double> velocity = velocityInput.d("Velocity").withDefault(30.0);
         awaitInputs(velocityInput);
+        if (!Double.isFinite(velocity.get()) || velocity.get() <= 0 || velocity.get() >= 0.85 * Math.min(forwardVelocity,strafeVelocity))
+            abort("Choose a deceleration threshold below 85% of the smaller measured max velocity.");
 
         double forwardDeceleration = step(new ForwardDeceleration(localizerFunction, drivetrainFunction, velocity.get()));
         double strafeDeceleration = step(new StrafeDeceleration(localizerFunction, drivetrainFunction, velocity.get()));
+        measured("Forward Deceleration", "deceleration", forwardDeceleration, true);
+        measured("Strafe Deceleration", "deceleration", strafeDeceleration, true);
 
         List<Double> headingBraking = step(new HeadingBraking(localizerFunction, drivetrainFunction));
         double heading = step(new HeadingTuner(localizerFunction, drivetrainFunction));
@@ -55,6 +64,7 @@ public class ForesightTuner extends Procedure {
         Inputs distanceBrakingInput = inputs("Distance", "The distance to drive in inches for the Forward and Strafe Braking Identifiers. Distance must be at least 15 inches for accurate results.");
         Inputs.Field<Double> distanceBraking = distanceBrakingInput.d("Distance").withDefault(36.0);
         awaitInputs(distanceBrakingInput);
+        if (!Double.isFinite(distanceBraking.get()) || distanceBraking.get() > 60) abort("Choose a finite braking distance no greater than 60 inches.");
         double safeDistanceBraking = Math.max(distanceBraking.get(), 15.0);
 
         List<Double> forwardBraking = step(new ForwardBraking(localizerFunction, drivetrainFunction, headingLinear, headingQuadratic, heading, safeDistanceBraking));
@@ -109,7 +119,10 @@ public class ForesightTuner extends Procedure {
         result("coast kV", coast);
         result("brake kV", brake);
 
+        if (!profileId.equals(DriveCalibrationProfile.load().id)) abort("Drive profile changed during tuning");
+        result("FORESIGHT_CALIBRATION_ID", profileId);
         code(Language.JAVA,
+        "public static final String FORESIGHT_CALIBRATION_ID = \""+profileId+"\";\n" +
         "public static ForesightConfig foresightConfig = new ForesightConfig(\n" +
                 "            c -> {\n" +
                 "                Controller primaryTranslationalForward = Controller.proportional("+forwardTranslationalPrimary+");\n" +
@@ -133,6 +146,7 @@ public class ForesightTuner extends Procedure {
                 "                c.maxAchievableStrafeVelocity.set("+strafeVelocity+");\n" +
                 "                c.naturalForwardDeceleration.set("+forwardDeceleration+");\n" +
                 "                c.naturalStrafeDeceleration.set("+strafeDeceleration+");\n" +
+                "                c.maxPathSpeed.set(0.25);\n" +
                 "            }\n" +
                 "    );");
     }
@@ -182,6 +196,7 @@ class ForwardVelocity extends TuningOpMode<Double> {
     protected Double runTuningOpMode() throws InterruptedException {
         Localizer localizer = localizerFunction.apply(hardwareMap);
         Drivetrain drivetrain = drivetrainFunction.apply(hardwareMap);
+        try {
 
         boolean end = false;
 
@@ -196,10 +211,16 @@ class ForwardVelocity extends TuningOpMode<Double> {
 
         Thread.sleep(1000);
         waitForStart();
+        if (isStopRequested()) throw new InterruptedException("Stopped before start");
+        final long safetyStart = System.nanoTime();
         localizer.setPose(Pose.zero());
         localizer.update();
 
         while (!end) {
+            if (isStopRequested()) throw new InterruptedException("Tuning stopped");
+            if ((System.nanoTime()-safetyStart)/1e9 > 12) throw new IllegalStateException("ForwardVelocity timed out");
+            Thread.sleep(20);
+            if (Math.abs(localizer.pose().x()) > distance + 12 || Math.abs(localizer.pose().y()) > 12) throw new IllegalStateException("ForwardVelocity travel limit exceeded");
             localizer.update();
             if (Math.abs(localizer.pose().x()) > distance) {
                 end = true;
@@ -219,6 +240,7 @@ class ForwardVelocity extends TuningOpMode<Double> {
         }
         average /= velocities.size();
         return average;
+        } finally { drivetrain.stop(); }
     }
 }
 
@@ -240,6 +262,7 @@ class StrafeVelocity extends TuningOpMode<Double> {
     protected Double runTuningOpMode() throws InterruptedException {
         Localizer localizer = localizerFunction.apply(hardwareMap);
         Drivetrain drivetrain = drivetrainFunction.apply(hardwareMap);
+        try {
 
         boolean end = false;
 
@@ -254,10 +277,16 @@ class StrafeVelocity extends TuningOpMode<Double> {
 
         Thread.sleep(1000);
         waitForStart();
+        if (isStopRequested()) throw new InterruptedException("Stopped before start");
+        final long safetyStart = System.nanoTime();
         localizer.setPose(Pose.zero());
         localizer.update();
 
         while (!end) {
+            if (isStopRequested()) throw new InterruptedException("Tuning stopped");
+            if ((System.nanoTime()-safetyStart)/1e9 > 12) throw new IllegalStateException("StrafeVelocity timed out");
+            Thread.sleep(20);
+            if (Math.abs(localizer.pose().y()) > distance + 12 || Math.abs(localizer.pose().x()) > 12) throw new IllegalStateException("StrafeVelocity travel limit exceeded");
             localizer.update();
             if (Math.abs(localizer.pose().y()) > distance) {
                 end = true;
@@ -277,6 +306,7 @@ class StrafeVelocity extends TuningOpMode<Double> {
         }
         average /= velocities.size();
         return average;
+        } finally { drivetrain.stop(); }
     }
 }
 
@@ -303,6 +333,7 @@ class ForwardDeceleration extends TuningOpMode<Double> {
     protected Double runTuningOpMode() throws InterruptedException {
         Localizer localizer = localizerFunction.apply(hardwareMap);
         Drivetrain drivetrain = drivetrainFunction.apply(hardwareMap);
+        try {
 
         accelerations.clear();
         previousVelocity = 0;
@@ -315,12 +346,18 @@ class ForwardDeceleration extends TuningOpMode<Double> {
         DrivePowers power = new DrivePowers(1, 0, 0);
         Thread.sleep(1000);
         waitForStart();
+        if (isStopRequested()) throw new InterruptedException("Stopped before start");
+        final long safetyStart = System.nanoTime();
         localizer.setPose(Pose.zero());
         localizer.update();
 
         drivetrain.drive(power, false);
 
         while (!stopping) {
+            if (isStopRequested()) throw new InterruptedException("Tuning stopped");
+            if ((System.nanoTime()-safetyStart)/1e9 > 12) throw new IllegalStateException("ForwardDeceleration timed out");
+            Thread.sleep(20);
+            if (Math.abs(localizer.pose().x()) > 60 || Math.abs(localizer.pose().y()) > 12) throw new IllegalStateException("ForwardDeceleration travel limit exceeded");
             localizer.update();
             double currentVelocity = localizer.twist().toVector2D().x();
             if (Math.abs(currentVelocity) > velocity) {
@@ -337,6 +374,10 @@ class ForwardDeceleration extends TuningOpMode<Double> {
         boolean end = false;
 
         while (!end) {
+            if (isStopRequested()) throw new InterruptedException("Tuning stopped");
+            if ((System.nanoTime()-safetyStart)/1e9 > 12) throw new IllegalStateException("ForwardDeceleration timed out");
+            Thread.sleep(20);
+            if (Math.abs(localizer.pose().x()) > 60 || Math.abs(localizer.pose().y()) > 12) throw new IllegalStateException("ForwardDeceleration travel limit exceeded");
             localizer.update();
             drivetrain.stop(false);
             double currentVelocity = localizer.twist().toVector2D().x();
@@ -371,6 +412,7 @@ class ForwardDeceleration extends TuningOpMode<Double> {
         average /= accelerations.size();
 
         return Math.abs(average);
+        } finally { drivetrain.stop(); }
     }
 }
 
@@ -397,6 +439,7 @@ class StrafeDeceleration extends TuningOpMode<Double> {
     protected Double runTuningOpMode() throws InterruptedException {
         Localizer localizer = localizerFunction.apply(hardwareMap);
         Drivetrain drivetrain = drivetrainFunction.apply(hardwareMap);
+        try {
 
         accelerations.clear();
         previousVelocity = 0;
@@ -409,12 +452,18 @@ class StrafeDeceleration extends TuningOpMode<Double> {
         DrivePowers power = new DrivePowers(0, 1, 0);
         Thread.sleep(1000);
         waitForStart();
+        if (isStopRequested()) throw new InterruptedException("Stopped before start");
+        final long safetyStart = System.nanoTime();
         localizer.setPose(Pose.zero());
         localizer.update();
 
         drivetrain.drive(power, false);
 
         while (!stopping) {
+            if (isStopRequested()) throw new InterruptedException("Tuning stopped");
+            if ((System.nanoTime()-safetyStart)/1e9 > 12) throw new IllegalStateException("StrafeDeceleration timed out");
+            Thread.sleep(20);
+            if (Math.abs(localizer.pose().y()) > 60 || Math.abs(localizer.pose().x()) > 12) throw new IllegalStateException("StrafeDeceleration travel limit exceeded");
             localizer.update();
             double currentVelocity = localizer.twist().toVector2D().y();
             if (Math.abs(currentVelocity) > velocity) {
@@ -431,6 +480,10 @@ class StrafeDeceleration extends TuningOpMode<Double> {
         boolean end = false;
 
         while (!end) {
+            if (isStopRequested()) throw new InterruptedException("Tuning stopped");
+            if ((System.nanoTime()-safetyStart)/1e9 > 12) throw new IllegalStateException("StrafeDeceleration timed out");
+            Thread.sleep(20);
+            if (Math.abs(localizer.pose().y()) > 60 || Math.abs(localizer.pose().x()) > 12) throw new IllegalStateException("StrafeDeceleration travel limit exceeded");
             drivetrain.stop(false);
             localizer.update();
             double currentVelocity = localizer.twist().toVector2D().y();
@@ -465,6 +518,7 @@ class StrafeDeceleration extends TuningOpMode<Double> {
         average /= accelerations.size();
 
         return Math.abs(average);
+        } finally { drivetrain.stop(); }
     }
 }
 
@@ -506,6 +560,7 @@ class HeadingBraking extends TuningOpMode<List<Double>> {
     protected List<Double> runTuningOpMode() throws InterruptedException {
         Localizer localizer = localizerFunction.apply(hardwareMap);
         Drivetrain drivetrain = drivetrainFunction.apply(hardwareMap);
+        try {
 
         localizer.setPose(Pose.zero());
         localizer.update();
@@ -516,11 +571,17 @@ class HeadingBraking extends TuningOpMode<List<Double>> {
 
         Thread.sleep(1000);
         waitForStart();
+        if (isStopRequested()) throw new InterruptedException("Stopped before start");
+        final long safetyStart = System.nanoTime();
         localizer.setPose(Pose.zero());
         localizer.update();
         timer.reset();
 
         while (state != State.DONE && !isStopRequested()) {
+            if (isStopRequested()) throw new InterruptedException("Tuning stopped");
+            if ((System.nanoTime()-safetyStart)/1e9 > 100) throw new IllegalStateException("HeadingBraking timed out");
+            Thread.sleep(20);
+            if (Math.abs(localizer.pose().x()) > 12 || Math.abs(localizer.pose().y()) > 12) throw new IllegalStateException("HeadingBraking translation exceeded");
             localizer.update();
             double currentHeading = localizer.pose().heading();
             totalHeading += Angle.normalizeSigned(currentHeading - previousHeading);
@@ -583,6 +644,7 @@ class HeadingBraking extends TuningOpMode<List<Double>> {
 
 
         return coefficients;
+        } finally { drivetrain.stop(); }
     }
 
     private enum State {
@@ -643,6 +705,7 @@ class HeadingTuner extends TuningOpMode<Double> {
     protected Double runTuningOpMode() throws InterruptedException {
         Localizer localizer = localizerFunction.apply(hardwareMap);
         Drivetrain drivetrain = drivetrainFunction.apply(hardwareMap);
+        try {
 
         localizer.setPose(Pose.zero());
         localizer.update();
@@ -655,6 +718,8 @@ class HeadingTuner extends TuningOpMode<Double> {
 
         Thread.sleep(1000);
         waitForStart();
+        if (isStopRequested()) throw new InterruptedException("Stopped before start");
+        final long safetyStart = System.nanoTime();
         localizer.setPose(Pose.zero());
         localizer.update();
         timer.reset();
@@ -662,6 +727,10 @@ class HeadingTuner extends TuningOpMode<Double> {
         drivetrain.drive(new DrivePowers(0.0, 0.0, POWER), false);
 
         while (!done && !isStopRequested()) {
+            if (isStopRequested()) throw new InterruptedException("Tuning stopped");
+            if ((System.nanoTime()-safetyStart)/1e9 > 12) throw new IllegalStateException("HeadingTuner timed out");
+            Thread.sleep(20);
+            if (Math.abs(localizer.pose().x()) > 12 || Math.abs(localizer.pose().y()) > 12) throw new IllegalStateException("HeadingTuner travel limit exceeded");
             double now = timer.seconds();
             double dt = now - lastTime;
             if (dt <= 0) dt = 1e-6;
@@ -689,6 +758,7 @@ class HeadingTuner extends TuningOpMode<Double> {
 
         drivetrain.drive(new DrivePowers(0.0, 0.0, 0.0), true);
         return calculatekP(ALPHA);
+        } finally { drivetrain.stop(); }
     }
 
     private double calculatekP(double alpha) {
@@ -777,6 +847,7 @@ class ForwardBraking extends TuningOpMode<List<Double>> {
     protected List<Double> runTuningOpMode() throws InterruptedException {
         Localizer localizer = localizerFunction.apply(hardwareMap);
         Drivetrain drivetrain = drivetrainFunction.apply(hardwareMap);
+        try {
 
         localizer.setPose(Pose.zero());
         localizer.update();
@@ -787,6 +858,8 @@ class ForwardBraking extends TuningOpMode<List<Double>> {
 
         Thread.sleep(1000);
         waitForStart();
+        if (isStopRequested()) throw new InterruptedException("Stopped before start");
+        final long safetyStart = System.nanoTime();
         localizer.setPose(Pose.zero());
         localizer.update();
         timer.reset();
@@ -794,6 +867,9 @@ class ForwardBraking extends TuningOpMode<List<Double>> {
         drivetrain.drive(new DrivePowers(maxPower,0,0), false);
 
         while (state != State.DONE && !isStopRequested()) {
+            if (isStopRequested()) throw new InterruptedException("Tuning stopped");
+            if ((System.nanoTime()-safetyStart)/1e9 > 100) throw new IllegalStateException("ForwardBraking timed out");
+            Thread.sleep(20);
             localizer.update();
             if (Math.abs(localizer.pose().x()) > distance + OVERRUN || Math.abs(localizer.pose().y()) > DRIFT) {
                 drivetrain.stop();
@@ -844,6 +920,7 @@ class ForwardBraking extends TuningOpMode<List<Double>> {
         }
 
         return coefficients;
+        } finally { drivetrain.stop(); }
     }
 
     private double getHeadingPower(Localizer localizer) {
@@ -955,6 +1032,7 @@ class StrafeBraking extends TuningOpMode<List<Double>> {
     protected List<Double> runTuningOpMode() throws InterruptedException {
         Localizer localizer = localizerFunction.apply(hardwareMap);
         Drivetrain drivetrain = drivetrainFunction.apply(hardwareMap);
+        try {
 
         localizer.setPose(Pose.zero());
         localizer.update();
@@ -965,6 +1043,8 @@ class StrafeBraking extends TuningOpMode<List<Double>> {
 
         Thread.sleep(1000);
         waitForStart();
+        if (isStopRequested()) throw new InterruptedException("Stopped before start");
+        final long safetyStart = System.nanoTime();
         localizer.setPose(Pose.zero());
         localizer.update();
         timer.reset();
@@ -972,6 +1052,9 @@ class StrafeBraking extends TuningOpMode<List<Double>> {
         drivetrain.drive(new DrivePowers(0,maxPower,0), false);
 
         while (state != State.DONE && !isStopRequested()) {
+            if (isStopRequested()) throw new InterruptedException("Tuning stopped");
+            if ((System.nanoTime()-safetyStart)/1e9 > 100) throw new IllegalStateException("StrafeBraking timed out");
+            Thread.sleep(20);
             localizer.update();
             if (Math.abs(localizer.pose().y()) > distance + OVERRUN || Math.abs(localizer.pose().x()) > DRIFT) {
                 drivetrain.stop();
@@ -1023,6 +1106,7 @@ class StrafeBraking extends TuningOpMode<List<Double>> {
         }
 
         return coefficients;
+        } finally { drivetrain.stop(); }
     }
 
     private double getHeadingPower(Localizer localizer) {
@@ -1120,6 +1204,7 @@ class ForwardTranslational extends TuningOpMode<List<Double>> {
     protected List<Double> runTuningOpMode() throws InterruptedException {
         Localizer localizer = localizerFunction.apply(hardwareMap);
         Drivetrain drivetrain = drivetrainFunction.apply(hardwareMap);
+        try {
 
         localizer.setPose(Pose.zero());
         localizer.update();
@@ -1132,6 +1217,8 @@ class ForwardTranslational extends TuningOpMode<List<Double>> {
 
         Thread.sleep(1000);
         waitForStart();
+        if (isStopRequested()) throw new InterruptedException("Stopped before start");
+        final long safetyStart = System.nanoTime();
         localizer.setPose(Pose.zero());
         localizer.update();
         timer.reset();
@@ -1139,6 +1226,10 @@ class ForwardTranslational extends TuningOpMode<List<Double>> {
         drivetrain.drive(new DrivePowers(POWER, 0.0, 0.0), false);
 
         while (!done && !isStopRequested()) {
+            if (isStopRequested()) throw new InterruptedException("Tuning stopped");
+            if ((System.nanoTime()-safetyStart)/1e9 > 12) throw new IllegalStateException("ForwardTranslational timed out");
+            Thread.sleep(20);
+            if (Math.abs(localizer.pose().x()) > 48 || Math.abs(localizer.pose().y()) > 48) throw new IllegalStateException("ForwardTranslational travel limit exceeded");
             double now = timer.seconds();
             double dt = now - lastTime;
             if (dt <= 0) dt = 1e-6;
@@ -1171,6 +1262,7 @@ class ForwardTranslational extends TuningOpMode<List<Double>> {
 
         //  kP_large, kP_small, coast kV, and brake kV (scaled by aggressiveness factor)
         return List.of(kP_large, kP_small, kV, kV * VEL_AGGRESSIVENESS);
+        } finally { drivetrain.stop(); }
     }
 
     private double calculatekP(double alpha) {
@@ -1244,6 +1336,7 @@ class StrafeTranslational extends TuningOpMode<List<Double>> {
     protected List<Double> runTuningOpMode() throws InterruptedException {
         Localizer localizer = localizerFunction.apply(hardwareMap);
         Drivetrain drivetrain = drivetrainFunction.apply(hardwareMap);
+        try {
 
         localizer.setPose(Pose.zero());
         localizer.update();
@@ -1256,6 +1349,8 @@ class StrafeTranslational extends TuningOpMode<List<Double>> {
 
         Thread.sleep(1000);
         waitForStart();
+        if (isStopRequested()) throw new InterruptedException("Stopped before start");
+        final long safetyStart = System.nanoTime();
         localizer.setPose(Pose.zero());
         localizer.update();
         timer.reset();
@@ -1263,6 +1358,10 @@ class StrafeTranslational extends TuningOpMode<List<Double>> {
         drivetrain.drive(new DrivePowers(0.0, POWER, 0.0), false);
 
         while (!done && !isStopRequested()) {
+            if (isStopRequested()) throw new InterruptedException("Tuning stopped");
+            if ((System.nanoTime()-safetyStart)/1e9 > 12) throw new IllegalStateException("StrafeTranslational timed out");
+            Thread.sleep(20);
+            if (Math.abs(localizer.pose().x()) > 48 || Math.abs(localizer.pose().y()) > 48) throw new IllegalStateException("StrafeTranslational travel limit exceeded");
             double now = timer.seconds();
             double dt = now - lastTime;
             if (dt <= 0) dt = 1e-6;
@@ -1294,6 +1393,7 @@ class StrafeTranslational extends TuningOpMode<List<Double>> {
         double kP_small = calculatekP(ALPHA_SMALL);
 
         return List.of(kP_large, kP_small);
+        } finally { drivetrain.stop(); }
     }
 
     private double calculatekP(double alpha) {

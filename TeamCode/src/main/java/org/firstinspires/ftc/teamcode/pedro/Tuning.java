@@ -1,6 +1,5 @@
 package org.firstinspires.ftc.teamcode.pedro;
 
-import com.pedropathing.algorithm.Foresight;
 import com.pedropathing.revhub.drivetrains.Mecanum;
 import com.pedropathing.tuning.autotune.Procedure;
 import com.pedropathing.tuning.autotune.Tuner;
@@ -31,6 +30,6 @@ public class Tuning {
         return new Tests(
                 map -> new Mecanum(map, Constants.drivetrainConfig),
                 map -> new MecanumIMULocalizer(map, Constants.drivetrainConfig),
-                () -> new Foresight(Constants.foresightConfig));
+                Constants::createMeasuredAlgorithm);
     }
 }
