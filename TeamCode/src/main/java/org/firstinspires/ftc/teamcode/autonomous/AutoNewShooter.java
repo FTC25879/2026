@@ -25,8 +25,8 @@ import org.firstinspires.ftc.robotcore.external.navigation.YawPitchRollAngles;
 public class AutoNewShooter extends LinearOpMode {
 
     // ---------- Driver-adjustable during INIT ----------
-    private static final double DEFAULT_FIRST_FORWARD_IN = 24.0;
-    private static final double DEFAULT_SHOOTER_RPM = 2650.0;
+    private static final double DEFAULT_FIRST_FORWARD_IN = 12.0;
+    private static final double DEFAULT_SHOOTER_RPM = 2550.0;
     private double baseDistanceIn = 58.0;
     private double firstForwardIn = DEFAULT_FIRST_FORWARD_IN;
     private double targetRPM = DEFAULT_SHOOTER_RPM;
@@ -261,7 +261,7 @@ public class AutoNewShooter extends LinearOpMode {
         try {
             while (canRun() && !shooterFault &&
                     (cycle.milliseconds() < FAST_SHOT_INTERVAL_MS ||
-                     closed.milliseconds() < GATE_CLOSE_MS)) {
+                            closed.milliseconds() < GATE_CLOSE_MS)) {
                 updateShooter();
                 sleep(5);
             }
@@ -409,7 +409,7 @@ public class AutoNewShooter extends LinearOpMode {
                     stopDrive();
                 } else {
                     double power = Range.clip(SHAKE_RETURN_KP * Math.abs(error)
-                            - SHAKE_RETURN_KD * alongRate,
+                                    - SHAKE_RETURN_KD * alongRate,
                             SHAKE_RETURN_MIN_POWER, SHAKE_RETURN_MAX_POWER);
                     setShakeTurn(direction * power);
                 }
@@ -483,7 +483,7 @@ public class AutoNewShooter extends LinearOpMode {
     private boolean move(double forwardIn, double strafeRightIn,
                          double speed, String label) {
         if (!canRun()) return false;
-        int fTicks = -(int)Math.round(forwardIn * DRIVE_TICKS_PER_INCH);
+        int fTicks = (int)Math.round(forwardIn * DRIVE_TICKS_PER_INCH); // Reversed forward direction
         int sTicks = -(int)Math.round(strafeRightIn * DRIVE_TICKS_PER_INCH * STRAFE_MULTIPLIER);
         // Same mixer as TeleOp: FL=F+S; BL=F-S; FR=F-S; BR=F+S
         int[] deltas = {fTicks + sTicks, fTicks - sTicks,

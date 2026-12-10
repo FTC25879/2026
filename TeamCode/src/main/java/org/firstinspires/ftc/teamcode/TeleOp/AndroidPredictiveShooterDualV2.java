@@ -79,8 +79,9 @@ import java.util.Locale;
  * scored shots in fallback. Successful empty calibration clears the latch.
  * The 20ms prediction is still assumed; software timings do not measure true
  * motor latency. All thresholds need testing on the real robot.
- * Forward shooter controller unchanged. Intake alone brakes to near zero,
- * then uses a separate low-speed reverse regulator. Release X = stop; A restarts.
+ * Forward shooter controller unchanged. Intake starts without an RPM interlock.
+ * The separate reverse regulator brakes a spinning flywheel before reversing.
+ * Release X = stop both motors; A restarts.
  * CSV: adb pull /sdcard/Android/data/com.qualcomm.ftcrobotcontroller/files/shooterLogs
  * Always test with flywheel guarded, clear launch area, and a person ready to STOP.
  * Camera startup is optional: D-pad LEFT/RIGHT in INIT selects an alliance
@@ -94,14 +95,15 @@ import java.util.Locale;
  * BACK (front center button) diagnostics; R2 or L3/R3 precision drive/turn.
  * Match LB+UP/DOWN tunes recovery.
  * Gate: fixed 150 ms open / 250 ms closed reset. No repeats while Y is held.
- * X: brake shooter, reverse at INTAKE_REVERSE_SHOOTER_RPM, then feed intake.
+ * X: feed immediately (subject to gate/current/fault safety), and command
+ * reverse at INTAKE_REVERSE_SHOOTER_RPM independently.
  * Release X stops both motors; no automatic forward restart.
  * Both flowers start raised; their positional PWM stays enabled during INIT/match.
  * In match, B toggles both flowers together; they hold the selected position.
  * Preserves original hardware names, motor directions, camera/IMU aiming and
  * 28 ticks/motor revolution (1:1). Test aiming with shooter OFF first.
  */
-@TeleOp(name = "25879 R22 - Predictive Shooter Dual V2", group = "25879 Tuning")
+@TeleOp(name = "25879 R23 - Predictive Shooter Dual V2", group = "25879 Tuning")
 public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
     private DcMotor frontLeft, backLeft, frontRight, backRight;
     private DcMotorEx shooter;
@@ -139,7 +141,7 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
     private static final double MODEL_MAX_TAU = 2.5;
     private static final double MODEL_TRACE_S = 3.0;
     // Build identifier is visible on INIT and captured in every CSV row.
-    private static final String CAL_BUILD = "CAL-R22-FLOWER-HOLD";
+    private static final String CAL_BUILD = "CAL-R23-INTAKE-100RPM";
     // Latest hardware candidate: PredictiveShooter_1796323153983.csv.
     // Replay of 145 position/voltage samples matched the accepted R9 fit.
     // R9 timed out in verification, NOT identification. RB reuses only the
@@ -191,7 +193,7 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
     private static final double KF_QUIET_ACCEL_STD = 380.0; // RPM/s
     private static final double KF_SHOT_ACCEL_STD = 4500.0; // RPM/s
     // ===== INTAKE ANTI-JAM: EDIT THIS ONE RPM VALUE =====
-    private static final double INTAKE_REVERSE_SHOOTER_RPM = 200.0;
+    private static final double INTAKE_REVERSE_SHOOTER_RPM = 100.0;
     // Separate reverse-only controller; normal predictive settings are untouched.
     private static final double INTAKE_REVERSE_MAX_V = 2.5;
     private static final double INTAKE_REVERSE_MAX_DUTY = 0.25;
@@ -3310,13 +3312,13 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
 
     // Separate reverse-only PI loop. All signed speeds use the FTC motor's
     // logical direction: positive is the existing forward shooting direction.
-    // Never use the 2550-RPM forward model at 200 RPM in reverse.
+    // Never use the 2550-RPM forward model for low-speed reverse.
     private static final class IntakeReverseControl {
         enum Phase { OFF, BRAKING, WAIT_GATE, REVERSE, FAULT }
         Phase phase = Phase.OFF;
         long startNs, phaseNs, stillSinceNs, slowSinceNs;
         double integralV;
-        boolean feedAllowed, reachedReverseSpeed;
+        boolean feedAllowed, reverseSpeedReady, reachedReverseSpeed;
         String fault = "";
 
         void begin(long now) {
@@ -3324,16 +3326,16 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
             startNs = phaseNs = now;
             stillSinceNs = slowSinceNs = 0;
             integralV = 0;
-            feedAllowed = reachedReverseSpeed = false;
+            feedAllowed = reverseSpeedReady = reachedReverseSpeed = false;
             fault = "";
         }
-        void stop() { phase = Phase.OFF; feedAllowed = false; integralV = 0; }
-        void fail(String why) { phase = Phase.FAULT; feedAllowed = false; fault = why; }
+        void stop() { phase = Phase.OFF; feedAllowed = reverseSpeedReady = false; integralV = 0; }
+        void fail(String why) { phase = Phase.FAULT; feedAllowed = reverseSpeedReady = false; fault = why; }
         String status() {
             switch (phase) {
-                case BRAKING: return "INTAKE - STOPPING FLYWHEEL";
-                case WAIT_GATE: return "INTAKE - WAIT FOR GATE";
-                case REVERSE: return feedAllowed ? "INTAKE - REVERSE RUNNING" : "INTAKE - SPINNING REVERSE";
+                case BRAKING: return "FLYWHEEL BRAKING FOR REVERSE";
+                case WAIT_GATE: return "REVERSE - WAIT FOR GATE / CURRENT";
+                case REVERSE: return reverseSpeedReady ? "REVERSE RUNNING" : "RAMPING TO REVERSE RPM";
                 case FAULT: return "INTAKE FAULT: " + fault;
                 default: return "OFF";
             }
@@ -3375,17 +3377,18 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
                 fail("REVERSE OVERSPEED"); return 0;
             }
             double speed = -signed;
-            // Hysteresis: avoid repeatedly turning the intake on/off for one tick.
-            if (feedAllowed && speed < target * 0.25) feedAllowed = false;
-            if (speed >= target * 0.65) { feedAllowed = true; reachedReverseSpeed = true; }
-            if (speed < target * 0.25 || !feedAllowed) {
+            // Speed hysteresis is diagnostic / stall protection ONLY.
+            // It no longer enables or disables the intake motor.
+            if (reverseSpeedReady && speed < target * 0.25) reverseSpeedReady = false;
+            if (speed >= target * 0.65) { reverseSpeedReady = true; reachedReverseSpeed = true; }
+            if (speed < target * 0.25 || !reverseSpeedReady) {
                 if (slowSinceNs == 0) slowSinceNs = now;
             } else slowSinceNs = 0;
             if ((!reachedReverseSpeed && now - phaseNs > INTAKE_REVERSE_SPIN_TIMEOUT_NS)
                     || (slowSinceNs != 0 && now - slowSinceNs > INTAKE_REVERSE_SPIN_TIMEOUT_NS)) {
                 fail("REVERSE SPEED NOT REACHED"); return 0;
             }
-            if (limited || gateBusy) { feedAllowed = false; return 0; }
+            if (limited || gateBusy) { return 0; }
             double error = target - speed;
             // Bounded PI with anti-windup. Low-voltage, low-duty reverse only.
             double base = 0.8 + 0.003 * error;
@@ -3507,13 +3510,15 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
 
     private void updateIntakeAndServos() {
         updateGate(System.nanoTime());
-        // Feed only after confirmed reverse rotation. No intake while the
-        // flywheel is still forward-spinning, braking, or faulted.
-        double requestedIntakePower = intakeReverseActive && intakeReverse.feedAllowed
+        // Intake does NOT wait for the flywheel to stop or reach reverse RPM.
+        // Keep the existing independent gate, current, and fault interlocks.
+        double requestedIntakePower = intakeReverseActive
                 && !currentLimited && !shooterFault && !gatePushing && !gateResetting(System.nanoTime())
                 && intakeMode == IntakeMode.FORWARD ? 1.0 : 0.0;
         ballPusher.setPower(requestedIntakePower);
         intakeMotorCommand = requestedIntakePower;
+        // CSV records actual intake permission, not reverse RPM readiness.
+        intakeReverse.feedAllowed = requestedIntakePower != 0.0;
     }
 
     private boolean gateResetting(long now) {
@@ -4675,7 +4680,9 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
     private String intakeStatusText() {
         if (intakeTimedOut) return "AUTO OFF (10s)";
         if (shooterFault && (gamepad1.x || gamepad2.x)) return "BLOCKED - SHOOTER FAULT";
-        if (intakeReverseActive && !intakeReverse.feedAllowed) return "WAIT FOR REVERSE";
+        if (intakeReverseActive && currentLimited) return "PAUSED - CURRENT LIMIT";
+        if (intakeReverseActive && (gatePushing || gateResetting(System.nanoTime())))
+            return "PAUSED - GATE RESET";
         if (intakeMode == IntakeMode.FORWARD) return "FORWARD";
         if (intakeMode == IntakeMode.REVERSE) return "REVERSE";
         return "OFF";

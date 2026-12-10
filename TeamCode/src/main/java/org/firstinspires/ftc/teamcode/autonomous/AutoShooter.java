@@ -23,7 +23,7 @@ public class AutoShooter extends LinearOpMode {
 
     // ---------- Driver-adjustable during INIT ----------
     private static final double DEFAULT_FIRST_FORWARD_IN = 24.0;
-    private static final double DEFAULT_SHOOTER_RPM = 2650.0;
+    private static final double DEFAULT_SHOOTER_RPM = 2550.0;
     private double baseDistanceIn = 58.0;
     private double firstForwardIn = DEFAULT_FIRST_FORWARD_IN;
     private double targetRPM = DEFAULT_SHOOTER_RPM;
