@@ -11,6 +11,7 @@ import com.qualcomm.robotcore.hardware.IMU;
 import com.qualcomm.hardware.rev.RevHubOrientationOnRobot;
 import com.qualcomm.robotcore.hardware.DcMotorEx;
 import com.qualcomm.robotcore.hardware.Servo;
+import com.qualcomm.robotcore.hardware.PwmControl;
 import com.qualcomm.robotcore.hardware.VoltageSensor;
 import com.qualcomm.robotcore.util.ElapsedTime;
 import com.qualcomm.robotcore.util.Range;
@@ -37,12 +38,15 @@ import java.util.Locale;
 
 /**
  * HELIX HYDRAULICS #25879 - competition TeleOp, FTC SDK 12.0.
- * BOTH gamepads: A shooter toggle; B stick toggle; X intake hold;
- * D-pad LEFT reverse intake; Y = one timed gate pulse (any RPM).
+ * BOTH gamepads: A shooter toggle; X intake hold; Y = one timed gate pulse (any RPM).
+ * B toggles BOTH flowers UP/DOWN; LB+B toggles the stick (both pads).
+ * Match D-pad LEFT reverse intake disabled. R2 hold = 25% manual drive/turn.
+ * L2 press = one fast IMU-controlled left/right/return shake. Center sticks first.
+ * Y ignored during shake; release and press again after return. Joysticks cancel.
  * D-pad RIGHT hold = align to an upright HIVE on your alliance (turn only).
  * Release to stop aiming; joysticks or Y cancel aim until released. Camera acquires heading; IMU turns in bounded steps; camera validates.
- * INIT D-pad LEFT=RED, RIGHT=BLUE; UP/DOWN adjusts gate travel; Y previews gate.
- * INIT START + UP/DOWN jogs both flower servos.
+ * INIT D-pad LEFT=RED, RIGHT=BLUE. Gate stays closed; no gate adjustments.
+ * INIT holds both flowers UP; no manual jogging. B tunes strength in INIT.
  * SHOOTER: discrete state-space position/RPM Kalman observer + model-derived
  * feedback (pole placement), voltage feedforward and latency prediction.
  * FIRST TEST: remove ALL balls, guard the wheel, keep robot still.
@@ -61,8 +65,8 @@ import java.util.Locale;
  * unrelated; camera calibration is optional and per run. Do not re-arm LB
  * when you only want to use an already loaded shooter model.
  * A cancels; STOP always stops. Do not touch the mechanism during restart.
- * Match: LB + UP/DOWN changes strength, plain UP/DOWN changes RPM, RB + UP/DOWN
- * trims gate. BACK shows details. Y = fixed timed pulse as before.
+ * Match: LB + UP/DOWN changes strength, plain UP/DOWN changes RPM.
+ * BACK shows details. Y = fixed timed pulse (blocked during intake).
  * BACK then test three identical balls per strength, stationary, waiting READY
  * before every Y press. Try level 2, then 3; only increase if overshoot stays low.
  * The best tested (not automatically applied) level needs 3 clean shots,
@@ -75,7 +79,8 @@ import java.util.Locale;
  * scored shots in fallback. Successful empty calibration clears the latch.
  * The 20ms prediction is still assumed; software timings do not measure true
  * motor latency. All thresholds need testing on the real robot.
- * New settings are separate from the original dual TeleOp. No reverse braking.
+ * Forward shooter controller unchanged. Intake alone brakes to near zero,
+ * then uses a separate low-speed reverse regulator. Release X = stop; A restarts.
  * CSV: adb pull /sdcard/Android/data/com.qualcomm.ftcrobotcontroller/files/shooterLogs
  * Always test with flywheel guarded, clear launch area, and a person ready to STOP.
  * Camera startup is optional: D-pad LEFT/RIGHT in INIT selects an alliance
@@ -85,15 +90,18 @@ import java.util.Locale;
  * Optional INIT camera calibration: align the ball exit at exactly 35 in
  * horizontally from the center of the HIVE mouth; hold A for 1 second.
  * Drivetrain, shooter and intake remain OFF in INIT.
- * Match D-pad UP/DOWN +/-10 RPM; RB + UP/DOWN gate travel trim (Reyansh).
- * BACK (front center button) diagnostics; L3/R3 hold precision drive/turn.
- * Rear triggers remain unused; match LB+UP/DOWN tunes recovery, RB trims gate.
- * Gate: timed 150 ms open, 250 ms closed reset, no repeats while Y is held.
- * INIT Y hold remains a manual preview (empty shooter only).
+ * Match D-pad UP/DOWN +/-10 RPM; no gate trim.
+ * BACK (front center button) diagnostics; R2 or L3/R3 precision drive/turn.
+ * Match LB+UP/DOWN tunes recovery.
+ * Gate: fixed 150 ms open / 250 ms closed reset. No repeats while Y is held.
+ * X: brake shooter, reverse at INTAKE_REVERSE_SHOOTER_RPM, then feed intake.
+ * Release X stops both motors; no automatic forward restart.
+ * Both flowers start raised; their positional PWM stays enabled during INIT/match.
+ * In match, B toggles both flowers together; they hold the selected position.
  * Preserves original hardware names, motor directions, camera/IMU aiming and
  * 28 ticks/motor revolution (1:1). Test aiming with shooter OFF first.
  */
-@TeleOp(name = "25879 R15 - Predictive Shooter Dual V2", group = "25879 Tuning")
+@TeleOp(name = "25879 R22 - Predictive Shooter Dual V2", group = "25879 Tuning")
 public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
     private DcMotor frontLeft, backLeft, frontRight, backRight;
     private DcMotorEx shooter;
@@ -102,20 +110,21 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
     // Expansion Hub: port 1 flower1 (robot right), port 2 flower2 (robot left).
     // The names, not the physical port numbers, identify them in hardwareMap.
     private Servo flower1, flower2;
-    private boolean flowerServosReady;
-    private boolean flowerCommanded;
-    // Shared normalized position. No servo motion until the driver jogs it.
-    private static final double FLOWER_TEST_START = 0.50;
-    private static final double FLOWER_TEST_MIN = 0.0;
-    private static final double FLOWER_TEST_MAX = 1.0;
-    private static final double FLOWER_JOG_STEP = 0.01;
-    private static final long FLOWER_JOG_PERIOD_NS = 80_000_000L;
-    // Set true if flower2 is mechanically mirrored and needs opposite
-    // electrical direction for matching mechanical motion.
+    // ===== FLOWER SERVO SETTINGS (logical position 0.0 to 1.0) =====
+    // Tune each UP position to hold the flower without pushing into a hard stop.
+    // A positional servo supplies its own holding torque; there is no force command.
+    private static final double FLOWER1_STANDING_POSITION = 0.75;
+    private static final double FLOWER1_DOWN_POSITION = 0.10;
+    private static final double FLOWER2_STANDING_POSITION = 0.75;
+    private static final double FLOWER2_DOWN_POSITION = 0.10;
+    // Preserve the previous direction. Set true only if left linkage is mirrored.
     private static final boolean FLOWER2_REVERSED = false;
-    private double flowerTestPosition = FLOWER_TEST_START;
-    private long lastFlowerJogNs;
-    private int lastFlowerJogDirection;
+    // Refresh commanded positions at 2 Hz, not every fast shooter iteration.
+    private static final long FLOWER_HOLD_REFRESH_NS = 500_000_000L;
+    private boolean flowersDown;
+    private boolean flowerServosReady;
+    private long lastFlowerHoldNs;
+    private long lastFlowerMoveNs;
     private String flowerStatus = "NOT CONFIGURED";
 
     // ===== STUDENT / MENTOR SHOOTER SETTINGS =====
@@ -130,7 +139,7 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
     private static final double MODEL_MAX_TAU = 2.5;
     private static final double MODEL_TRACE_S = 3.0;
     // Build identifier is visible on INIT and captured in every CSV row.
-    private static final String CAL_BUILD = "CAL-R15-SHOT-RECOVERY";
+    private static final String CAL_BUILD = "CAL-R22-FLOWER-HOLD";
     // Latest hardware candidate: PredictiveShooter_1796323153983.csv.
     // Replay of 145 position/voltage samples matched the accepted R9 fit.
     // R9 timed out in verification, NOT identification. RB reuses only the
@@ -181,6 +190,22 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
     private static final double KF_COUNT_VAR = 0.55; // ticks^2; includes timing noise
     private static final double KF_QUIET_ACCEL_STD = 380.0; // RPM/s
     private static final double KF_SHOT_ACCEL_STD = 4500.0; // RPM/s
+    // ===== INTAKE ANTI-JAM: EDIT THIS ONE RPM VALUE =====
+    private static final double INTAKE_REVERSE_SHOOTER_RPM = 200.0;
+    // Separate reverse-only controller; normal predictive settings are untouched.
+    private static final double INTAKE_REVERSE_MAX_V = 2.5;
+    private static final double INTAKE_REVERSE_MAX_DUTY = 0.25;
+    private static final long INTAKE_REVERSE_WINDOW_NS = 200_000_000L;
+    private static final double INTAKE_REVERSE_STOP_RPM = 60.0;
+    private static final long INTAKE_REVERSE_STOP_STABLE_NS = 100_000_000L;
+    private static final long INTAKE_REVERSE_BRAKE_TIMEOUT_NS = 4_000_000_000L;
+    private static final long INTAKE_REVERSE_SPIN_TIMEOUT_NS = 3_000_000_000L;
+    private final IntakeReverseControl intakeReverse = new IntakeReverseControl();
+    private boolean intakeReverseActive;
+    private boolean intakeReverseStopping;
+    private long intakeReverseStoppedSinceNs;
+    private double intakeSignedRPM = Double.NaN;
+    private long intakeOverCurrentSinceNs;
     private static final double SHOOTER_CURRENT_SOFT_A = 5.0; // NOT a hard hardware limit
     private static final long SHOOTER_CURRENT_TRIP_NS = 300_000_000L;
     private static final double SHOOTER_LOW_BATTERY_STOP_V = 10.0;
@@ -433,20 +458,11 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
     private long logStartNs, logFlushNs;
     private String logName = "OFF";
 
-    // GATE POSITION DEFAULTS: set GATE_DEFAULT_OPEN to the desired open position.
-    // The gate starts CLOSED (0.189) and opens to 0.349 for each timed pulse.
-    // Legal GATE_DEFAULT_OPEN range with current limits: 0.209 through 0.500.
+    // Original fixed gate positions/timing. No INIT or match adjustments.
     private static final double GATE_CLOSED = 0.189;
     private static final double GATE_DEFAULT_OPEN = 0.349;
-    // Match timing: adjust ONLY these two values to tune pulse and reset.
     private static final long GATE_OPEN_MS = 150;
     private static final long GATE_RESET_MS = 250;
-    private static final double GATE_TRAVEL_STEP = 0.010;
-    private static final double GATE_TRAVEL_MIN = 0.020;
-    private static final double GATE_TRAVEL_MAX = 0.311;
-    // Keep live gamepad tuning as a travel offset from the closed position.
-    private double gateTravel = Range.clip(GATE_DEFAULT_OPEN - GATE_CLOSED,
-            GATE_TRAVEL_MIN, GATE_TRAVEL_MAX);
     private static final double STICK_CLOSED = 0.80;
     private static final double STICK_OPEN = 0.20;
     private boolean stickOpen = false;
@@ -454,6 +470,9 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
     private boolean gateYWasHeld;
     private long gateOpenCommandNs, gateClosedCommandNs;
     private double lastGatePulseMs = Double.NaN;
+    // Last command, not measured servo angle. Avoid repeated writes/jitter.
+    private double gateCommandPosition = Double.NaN;
+    private double intakeMotorCommand = 0.0;
 
     private static final double NORMAL_SPEED = 1.0;
     private static final double PRECISION_SPEED = 0.25;
@@ -562,6 +581,40 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
     private static final int AIM_MAX_STEPS = 16;
     private static final int AIM_MAX_CAMERA_CORRECTIONS = 1;
 
+    // ===== L2 BALL SHAKE (both gamepads, MATCH only) =====
+    // Right/left are yaw turns in place, NOT sideways strafes. The IMU
+    // measures yaw; no encoder-only guess or timed return is accepted.
+    // Start gentle. Tune on a clear field with the shooter OFF.
+    private static final double SHAKE_TRIGGER_THRESHOLD = 0.15;
+    private static final double SHAKE_ANGLE_DEG = 4.0;       // each side of original yaw
+    private static final double SHAKE_SWEEP_POWER = 0.32;    // fast outward/reversal power
+    private static final double SHAKE_SWEEP_TOLERANCE_DEG = 0.60;
+    private static final double SHAKE_RETURN_TOLERANCE_DEG = 0.80;
+    private static final double SHAKE_RETURN_KP = 0.055;
+    private static final double SHAKE_RETURN_KD = 0.0025;
+    private static final double SHAKE_RETURN_MIN_POWER = 0.09;
+    private static final double SHAKE_RETURN_MAX_POWER = 0.23;
+    private static final double SHAKE_RETURN_COAST_S = 0.040;
+    private static final double SHAKE_MAX_EXCURSION_DEG = 10.0;
+    private static final double SHAKE_STILL_RATE_DEG_S = 4.0;
+    private static final long SHAKE_CAPTURE_STABLE_NS = 60_000_000L;
+    private static final long SHAKE_RETURN_STABLE_NS = 120_000_000L;
+    private static final long SHAKE_CAPTURE_TIMEOUT_NS = 600_000_000L;
+    private static final long SHAKE_SWEEP_TIMEOUT_NS = 900_000_000L;
+    private static final long SHAKE_RETURN_TIMEOUT_NS = 1_500_000_000L;
+    private static final long SHAKE_SESSION_TIMEOUT_NS = 4_000_000_000L;
+    private static final long SHAKE_DISTURBANCE_NS = 250_000_000L;
+    private enum ShakePhase { IDLE, CAPTURE, RIGHT, LEFT, RETURN }
+    private ShakePhase shakePhase = ShakePhase.IDLE;
+    private boolean shakeWasHeld, shakeIncomplete, shakeYBlocked;
+    private double shakeReferenceYaw = Double.NaN;
+    private double shakePhaseOriginYaw = Double.NaN;
+    private double shakeFinalError = Double.NaN;
+    private double shakePeakExcursion;
+    private long shakeStartNs, shakePhaseStartNs, shakeStableSinceNs, shakeLastImuNs;
+    private long shakeFinishedNs;
+    private String shakeStatus = "L2: SHAKE BALL";
+
     private enum AimPhase { IDLE, ACQUIRE, TURN_STEP, STEP_SETTLE, VALIDATE, DONE, FAILED }
     private AimPhase aimPhase = AimPhase.IDLE;
     private double planOriginYaw, planTargetYaw, planDirection;
@@ -646,29 +699,36 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
             // Vision starts only when an alliance is explicitly chosen in INIT.
             runInitSetup();
             if (isStopRequested()) return;
+            holdBothFlowersUp(); // Always begin the match with both raised.
             controlTimer.reset();
             screenTimer.reset();
             openShooterLog();
             // A held aim button from INIT must be released after START.
             aimNeedsRelease = gamepad1.dpad_right || gamepad2.dpad_right;
             if (aimNeedsRelease) aimStatus = "RELEASE AIM AFTER START";
+            shakeWasHeld = shakeRequested(); // No automatic shake from INIT.
             clearPoseWindow();
             while (opModeIsActive()) {
                 updateButtons();
+                syncIntakeShooter();
                 updateShooter();
                 updateShooterStatus();
                 if (shooterCalActive || calibrationBlockedThisLoop) {
                     // Calibration owns the shooter; no motion/feed is allowed.
+                    if (shakeActive()) finishShake("CANCELLED - CALIBRATION", System.nanoTime());
+                    shakeWasHeld = shakeRequested(); // Require a new press afterwards.
                     ballPusher.setPower(0);
+                    intakeMotorCommand = 0.0;
                     applyDrive(0, 0, 0);
                     gatePushing = false;
-                    gate.setPosition(GATE_CLOSED);
+                    commandGatePosition(GATE_CLOSED);
                     gateYWasHeld = gateRequested();
                 } else {
                     updateIntakeAndServos();
                     updateDrive();
                 }
                 calibrationBlockedThisLoop = false;
+                maintainFlowerHold(System.nanoTime());
                 updateDashboard();
                 idle();
             }
@@ -707,7 +767,7 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
         shooter.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.FLOAT);
         shooter.setPower(0);
         ballPusher.setPower(0);
-        gate.setPosition(GATE_CLOSED);
+        commandGatePosition(GATE_CLOSED);
         stick.setPosition(STICK_CLOSED);
         loadShooterSettings();
         telemetry.setDisplayFormat(Telemetry.DisplayFormat.HTML);
@@ -717,59 +777,73 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
     // The two flower servos are optional so missing new config cannot prevent
     // manual TeleOp. Both are required for synchronized movement.
     private void initializeFlowerServos() {
+        try { flower1 = hardwareMap.get(Servo.class, "flower1"); }
+        catch (RuntimeException e) { flower1 = null; }
+        try { flower2 = hardwareMap.get(Servo.class, "flower2"); }
+        catch (RuntimeException e) { flower2 = null; }
+        if (flower1 != null && flower1 == flower2) {
+            flower1 = flower2 = null;
+            flowerStatus = "CHECK TWO DISTINCT SERVOS";
+            return;
+        }
+        holdBothFlowersUp();
+    }
+
+    // Hold a positional target using continuous PWM and the servo's internal
+    // feedback. Refresh periodically, but never increase the target repeatedly.
+    private boolean commandFlowerHold(Servo servo, double position, String name) {
+        if (servo == null) return false;
         try {
-            flower1 = hardwareMap.get(Servo.class, "flower1");
-            flower2 = hardwareMap.get(Servo.class, "flower2");
-            if (flower1 == flower2) {
-                flowerStatus = "CHECK TWO DISTINCT SERVOS";
-                return;
+            servo.setPosition(Range.clip(position, 0.0, 1.0));
+            if (servo instanceof PwmControl) {
+                PwmControl pwm = (PwmControl) servo;
+                if (!pwm.isPwmEnabled()) pwm.setPwmEnable();
             }
-            flowerServosReady = true;
-            // getPosition is the last SDK command, not a measured horn angle.
-            // Reuse a valid last right-servo command; otherwise start near center.
-            double right = flower1.getPosition();
-            if (finite(right) && right >= FLOWER_TEST_MIN && right <= FLOWER_TEST_MAX) {
-                flowerTestPosition = right;
-            }
-            flowerStatus = "READY - NOT MOVED";
+            return true;
         } catch (RuntimeException e) {
-            flowerServosReady = false;
-            flowerStatus = "CHECK flower1 / flower2 CONFIG";
+            android.util.Log.e("FTC25879", name + " servo hold failed", e);
+            return false;
         }
     }
 
-    private void updateFlowerJogInInit(long now) {
-        boolean up = (gamepad1.start && gamepad1.dpad_up)
-                || (gamepad2.start && gamepad2.dpad_up);
-        boolean down = (gamepad1.start && gamepad1.dpad_down)
-                || (gamepad2.start && gamepad2.dpad_down);
-        int direction = up == down ? 0 : up ? 1 : -1;
-        if (!flowerServosReady || direction == 0) {
-            lastFlowerJogDirection = 0;
-            return;
+    private double flower2PhysicalPosition(double logicalPosition) {
+        return FLOWER2_REVERSED ? 1.0 - logicalPosition : logicalPosition;
+    }
+
+    private void holdBothFlowersUp() {
+        flowersDown = false;
+        lastFlowerMoveNs = System.nanoTime();
+        applyFlowerHold(lastFlowerMoveNs);
+    }
+
+    private void applyFlowerHold(long now) {
+        lastFlowerHoldNs = now;
+        boolean rightOk = commandFlowerHold(flower1,
+                flowersDown ? FLOWER1_DOWN_POSITION : FLOWER1_STANDING_POSITION, "flower1");
+        boolean leftOk = commandFlowerHold(flower2, flower2PhysicalPosition(
+                flowersDown ? FLOWER2_DOWN_POSITION : FLOWER2_STANDING_POSITION), "flower2");
+        flowerServosReady = rightOk && leftOk;
+        if (!flowerServosReady && flowersDown) {
+            // If synchronized lowering fails, request UP on both independently.
+            flowersDown = false;
+            lastFlowerMoveNs = System.nanoTime();
+            commandFlowerHold(flower1, FLOWER1_STANDING_POSITION, "flower1");
+            commandFlowerHold(flower2, flower2PhysicalPosition(FLOWER2_STANDING_POSITION), "flower2");
         }
-        if (calibrationRequested) {
-            lastFlowerJogDirection = 0;
-            return; // Keep the robot stationary during vision capture.
-        }
-        if (direction == lastFlowerJogDirection
-                && now - lastFlowerJogNs < FLOWER_JOG_PERIOD_NS) return;
-        lastFlowerJogDirection = direction;
-        lastFlowerJogNs = now;
-        double next = Range.clip(flowerTestPosition + direction * FLOWER_JOG_STEP,
-                FLOWER_TEST_MIN, FLOWER_TEST_MAX);
-        if (flowerCommanded && next == flowerTestPosition) return;
-        try {
-            // Same logical command and same control iteration for both servos.
-            flower1.setPosition(next);
-            flower2.setPosition(FLOWER2_REVERSED ? 1.0 - next : next);
-            flowerTestPosition = next;
-            flowerCommanded = true;
-            flowerStatus = "HOLDING POSITION";
-        } catch (RuntimeException e) {
-            flowerServosReady = false;
-            flowerStatus = "SERVO ERROR - STOP AND CHECK";
-        }
+        flowerStatus = flowerServosReady ? (flowersDown ? "BOTH DOWN - HOLDING" : "BOTH UP - HOLDING")
+                : "CHECK FLOWERS - UP REQUESTED";
+    }
+
+    private void maintainFlowerHold(long now) {
+        if (now - lastFlowerHoldNs >= FLOWER_HOLD_REFRESH_NS) applyFlowerHold(now);
+    }
+
+    private void toggleBothFlowers() {
+        // Do not lower a single flower if one servo is missing or failed.
+        if (!flowerServosReady) return;
+        flowersDown = !flowersDown;
+        lastFlowerMoveNs = System.nanoTime();
+        applyFlowerHold(lastFlowerMoveNs);
     }
 
     private void updateInitCameraIndicator(long now) {
@@ -784,14 +858,11 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
         }
     }
 
-    // INIT: restore the master gate trim/preview alongside Android vision and flowers.
-    // Drivetrain, shooter and intake remain off.
+    // INIT: gate closed; shooter, drive and intake remain off.
     private void runInitSetup() {
         long nextDisplayNs = 0;
-        boolean previousUp = false;
-        boolean previousDown = false;
         gatePushing = false;
-        gate.setPosition(GATE_CLOSED);
+        commandGatePosition(GATE_CLOSED);
         while (!isStarted() && !isStopRequested()) {
             long now = System.nanoTime();
             // Live voltage is measured even with shooter OFF in INIT.
@@ -813,36 +884,26 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
             }
             maybeInitializeVisionInInit();
 
-            // Unmodified D-pad UP/DOWN adjusts gate travel just like Reyansh.
-            // START + D-pad UP/DOWN is reserved for the two flower servos.
-            boolean up = (gamepad1.dpad_up && !gamepad1.start)
-                    || (gamepad2.dpad_up && !gamepad2.start);
-            boolean down = (gamepad1.dpad_down && !gamepad1.start)
-                    || (gamepad2.dpad_down && !gamepad2.start);
-            if (up && !previousUp && !down) changeGateTravel(+1);
-            else if (down && !previousDown && !up) changeGateTravel(-1);
-            previousUp = up;
-            previousDown = down;
-
-            // Master gate preview: Y hold opens, release closes; shooter off.
-            gatePushing = gamepad1.y || gamepad2.y;
-            gate.setPosition(gatePushing ? gateOpenPosition() : GATE_CLOSED);
 
             readImu(now);
-            updateFlowerJogInInit(now);
-            boolean flowerSettled = lastFlowerJogNs == 0
-                    || now - lastFlowerJogNs >= AIM_SETTLE_NS;
+            maintainFlowerHold(now);
+            boolean flowerSettled = lastFlowerMoveNs == 0
+                    || now - lastFlowerMoveNs >= AIM_SETTLE_NS;
             updateVision(now, flowerSettled &&
                     (!imuValid || Math.abs(imuRate) <= AIM_STATIONARY_RATE_DEG_S));
             updateCalibrationInInit(now);
             updateInitCameraIndicator(now);
 
-            // Camera processing and servo jog continue at full loop speed.
+            // Camera processing continues while flowers remain held UP.
             // The display updates slowly and only shows stable instructions.
             if (now >= nextDisplayNs) {
                 nextDisplayNs = now + INIT_DISPLAY_PERIOD_NS;
                 telemetry.clearAll();
                 telemetry.addLine(color("<b>25879 | BEFORE START</b> " + CAL_BUILD, "#55BBFF"));
+                telemetry.addLine(String.format(Locale.US,
+                        "GATE FIXED %.3f / %.3f | Y shoots after START", GATE_CLOSED, GATE_DEFAULT_OPEN));
+                telemetry.addLine(String.format(Locale.US,
+                        "X: intake + reverse shooter %.0f RPM (match only)", INTAKE_REVERSE_SHOOTER_RPM));
                 telemetry.addLine("CAL MATH SELF-TEST: " + calMathSelfTest + " (not calibration)");
                 telemetry.addLine(color(String.format(Locale.US,
                         "<b>RECOVERY %d/5</b> | X slower / B faster", recoveryStrength), "#51DF99"));
@@ -862,8 +923,8 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
                 telemetry.addLine(color(recoveredModelArmed
                                 ? "LOG MODEL VERIFY ARMED: EMPTY / STILL! START, then A"
                                 : shooterCalArmed ? "MODEL CAL ARMED: EMPTY / STILL! START, then A"
-                                : shooterModelSaved ? "SHOOTER: START, then A to use saved model (LB optional)"
-                                : "SHOOTER: LB arms empty-wheel calibration",
+                                  : shooterModelSaved ? "SHOOTER: START, then A to use saved model (LB optional)"
+                                    : "SHOOTER: LB arms empty-wheel calibration",
                         (shooterCalArmed || recoveredModelArmed) ? "#FFD166" : "#55BBFF"));
                 telemetry.addLine("LB = full calibration | RB = verify latest log model");
                 if (recoveredModelArmed) telemetry.addLine(String.format(Locale.US,
@@ -876,7 +937,7 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
                 telemetry.addLine(color("Alliance: " + (alliance == Alliance.NOT_SELECTED
                                 ? "CHOOSE RED OR BLUE" : alliance.toString()),
                         alliance == Alliance.RED ? "#FF5964"
-                        : alliance == Alliance.BLUE ? "#55BBFF" : "#FFD166"));
+                                : alliance == Alliance.BLUE ? "#55BBFF" : "#FFD166"));
                 telemetry.addLine(String.format(Locale.US,
                         "2. Measure %.0f in horizontally:", CALIBRATION_DISTANCE_IN));
                 telemetry.addLine("Ball exit to center of HIVE mouth.");
@@ -889,35 +950,24 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
                     telemetry.addLine("35 in reference set. Ready to START.");
                 } else {
                     telemetry.addLine(color("Camera: " + (initCameraReady ? "READY"
-                            : visionPortal == null ? cameraStatus : "WAIT FOR HIVE"),
+                                    : visionPortal == null ? cameraStatus : "WAIT FOR HIVE"),
                             initCameraReady ? "#51DF99" : "#FFD166"));
                     telemetry.addLine("CAMERA ONLY: " + calibrationStatus);
                 }
-                telemetry.addLine(color("<b>FLOWERS: START + UP/DOWN (hold)</b>", "#55BBFF"));
-                if (flowerServosReady) {
-                    telemetry.addLine(mono(String.format(Locale.US,
-                            "Both %.3f | %s", flowerTestPosition,
-                            flowerCommanded ? "HOLD" : "NOT COMMANDED")));
-                    if (FLOWER2_REVERSED) telemetry.addLine("Left servo mirrored");
-                } else telemetry.addLine(color(flowerStatus, "#FF5964"));
-                telemetry.addLine(color("<b>GATE: UP/DOWN | Hold Y to preview</b>", "#55BBFF"));
-                telemetry.addLine(mono(String.format(Locale.US,
-                        "Closed %.3f | Open %.3f | Travel %.3f",
-                        GATE_CLOSED, gateOpenPosition(), gateTravel)));
-                telemetry.addLine(String.format(Locale.US, "Match: %d ms open / %d ms reset",
-                        GATE_OPEN_MS, GATE_RESET_MS));
-                telemetry.addLine("No balls during gate preview. START = match.");
+                telemetry.addLine(color("<b>FLOWERS: UP / HOLD IN INIT</b>", "#55BBFF"));
+                telemetry.addLine(color(flowerStatus, flowerServosReady ? "#51DF99" : "#FF5964"));
+                telemetry.addLine("After START: B toggles BOTH | LB+B: stick (either pad)");
                 telemetry.update();
             }
             sleep(40);
         }
         gatePushing = false;
-        gate.setPosition(GATE_CLOSED);
-        // Do not fire from a Y button held during the INIT preview. Allow the
+        commandGatePosition(GATE_CLOSED);
+        // Do not fire from a Y button held during INIT. Allow the
         // gate to close fully before its first match pulse.
         gateYWasHeld = gateRequested();
         gateClosedCommandNs = System.nanoTime();
-        // Flowers retain the final test command. No match flower controls yet.
+        // Both flowers return to their raised hold positions after START.
         // Latch existing controls so held INIT buttons do not trigger actions.
         lastUp1 = gamepad1.dpad_up;
         lastUp2 = gamepad2.dpad_up;
@@ -1058,13 +1108,13 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
         }
     }
 
-    private double gateOpenPosition() {
-        return Range.clip(GATE_CLOSED + gateTravel, 0.0, 1.0);
-    }
+    private double gateOpenPosition() { return GATE_DEFAULT_OPEN; }
 
-    private void changeGateTravel(int steps) {
-        gateTravel = Range.clip(gateTravel + steps * GATE_TRAVEL_STEP,
-                GATE_TRAVEL_MIN, GATE_TRAVEL_MAX);
+    private void commandGatePosition(double position) {
+        if (Double.isNaN(gateCommandPosition) || Math.abs(position - gateCommandPosition) > 0.000001) {
+            gate.setPosition(position);
+            gateCommandPosition = position;
+        }
     }
 
     private void updateButtons() {
@@ -1073,7 +1123,8 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
         if (a) {
             if (shooterCalActive) {
                 finishShooterCalibration(false, "CAL CANCELLED");
-            } else {
+            } else if (!intakeReverseActive && !intakeReverseStopping && !(gamepad1.x || gamepad2.x)) {
+                shooter.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.FLOAT);
                 shooterOn = !shooterOn;
                 resetShooterControl();
                 if (shooterOn && (shooterCalArmed || recoveredModelArmed)) startShooterCalibration();
@@ -1082,16 +1133,27 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
         lastA1 = gamepad1.a;
         lastA2 = gamepad2.a;
 
-        boolean b = (gamepad1.b && !lastB1) || (gamepad2.b && !lastB2);
-        if (b && !shooterCalActive && !calibrationBlockedThisLoop) {
-            stickOpen = !stickOpen;
-            stick.setPosition(stickOpen ? STICK_OPEN : STICK_CLOSED);
+        // Same keys on BOTH gamepads. A B edge selects exactly one function.
+        // Hold LB before pressing B for the stick, otherwise B toggles both flowers.
+        // The ORs mean two simultaneous identical presses toggle only once.
+        boolean b1 = gamepad1.b && !lastB1;
+        boolean b2 = gamepad2.b && !lastB2;
+        boolean flowerPressed = (b1 && !gamepad1.left_bumper) || (b2 && !gamepad2.left_bumper);
+        boolean stickPressed = (b1 && gamepad1.left_bumper) || (b2 && gamepad2.left_bumper);
+        if (!shooterCalActive && !calibrationBlockedThisLoop) {
+            if (flowerPressed) toggleBothFlowers();
+            if (stickPressed) {
+                stickOpen = !stickOpen;
+                stick.setPosition(stickOpen ? STICK_OPEN : STICK_CLOSED);
+            }
         }
         lastB1 = gamepad1.b;
         lastB2 = gamepad2.b;
 
-        updateIntakeCommand(gamepad1.x || gamepad2.x,
-                gamepad1.dpad_left || gamepad2.dpad_left);
+        // Reverse intake disabled on BOTH pads. D-pad LEFT still selects RED in INIT.
+        // updateIntakeCommand(gamepad1.x || gamepad2.x,
+        //         gamepad1.dpad_left || gamepad2.dpad_left);
+        updateIntakeCommand(gamepad1.x || gamepad2.x, false);
 
         boolean up = gamepad1.dpad_up || gamepad2.dpad_up;
         boolean down = gamepad1.dpad_down || gamepad2.dpad_down;
@@ -1099,26 +1161,18 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
                 || (gamepad2.dpad_up && !lastUp2);
         boolean downPressed = (gamepad1.dpad_down && !lastDown1)
                 || (gamepad2.dpad_down && !lastDown2);
-        // RB switches D-pad UP/DOWN from shooter RPM to gate travel trim.
-        boolean gateTrim = gamepad1.right_bumper || gamepad2.right_bumper;
+        // RB+D-pad is now unused in match play (no gate adjustment).
+        boolean rbHeld = gamepad1.right_bumper || gamepad2.right_bumper;
         boolean strengthTrim = gamepad1.left_bumper || gamepad2.left_bumper;
-        if (strengthTrim && !gateTrim && (upPressed != downPressed) && !shooterCalActive) {
-            recoveryStrength = Math.max(1, Math.min(5, recoveryStrength + (upPressed ? 1 : -1)));
-            resetReadiness();
-            shotTracking = false;
-            shotStatus = "STRENGTH CHANGED - NEXT SHOT";
-            saveShooterKP();
-        } else if (upPressed && !down) {
-            if (gateTrim) changeGateTravel(+1);
-            else {
-                targetRPM = Math.min(MAX_TARGET_RPM, targetRPM + RPM_STEP);
-                interferenceSinceSample = true;
+        if (!rbHeld && !shooterCalActive && (upPressed != downPressed) && !(up && down)) {
+            if (strengthTrim) {
+                recoveryStrength = Math.max(1, Math.min(5, recoveryStrength + (upPressed ? 1 : -1)));
                 resetReadiness();
-            }
-        } else if (downPressed && !up) {
-            if (gateTrim) changeGateTravel(-1);
-            else {
-                targetRPM = Math.max(MIN_TARGET_RPM, targetRPM - RPM_STEP);
+                shotTracking = false;
+                shotStatus = "STRENGTH CHANGED - NEXT SHOT";
+                saveShooterKP();
+            } else {
+                targetRPM = Range.clip(targetRPM + (upPressed ? RPM_STEP : -RPM_STEP), MIN_TARGET_RPM, MAX_TARGET_RPM);
                 interferenceSinceSample = true;
                 resetReadiness();
             }
@@ -1204,10 +1258,10 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
     private boolean shooterInterference() {
         // Use the CURRENT Y press and actual gate command/reset interval so even
         // a short press or dry fire invalidates the voltage-learning window.
-        return gateRequested() || gatePushing
+        return shakeInterfering(System.nanoTime()) || gateRequested() || gatePushing
                 || (gateOpenCommandNs != 0 && gateResetting(System.nanoTime()))
                 || gamepad1.x || gamepad2.x
-                || gamepad1.dpad_left || gamepad2.dpad_left
+                // || gamepad1.dpad_left || gamepad2.dpad_left // Reverse intake disabled.
                 || intakeMode != IntakeMode.OFF
                 || gamepad1.b || gamepad2.b
                 || gamepad1.dpad_right || gamepad2.dpad_right
@@ -1657,6 +1711,10 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
     // No additional hardware reads; handles irregular loop timing, and the
     // position subtraction (int) also handles normal 32-bit encoder rollover.
     private double estimateRPM(long windowNs) {
+        return Math.abs(estimateSignedRPM(windowNs));
+    }
+
+    private double estimateSignedRPM(long windowNs) {
         if (rpmHistorySize < 3) return Double.NaN;
         int newest = (rpmHistoryHead + rpmHistorySize - 1) % rpmHistoryTime.length;
         long newestNs = rpmHistoryTime[newest];
@@ -1683,7 +1741,7 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
         }
         double denominator = n * sumTT - sumT * sumT;
         if (denominator <= 0.0) return Double.NaN;
-        return Math.abs((n * sumTP - sumT * sumP) / denominator)
+        return ((n * sumTP - sumT * sumP) / denominator)
                 * 60.0 / TICKS_PER_MOTOR_REV;
     }
 
@@ -1845,13 +1903,13 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
         String waitReason = !voltageValid ? "WAIT FRESH VOLTAGE"
                 : !voltageAudit.number("CAL_PHASE_VOLTAGE_FINITE", phaseVoltage)
                 || voltageAudit.atLeast("CAL_PHASE_HEADROOM", phaseVoltage, 0.98 * shooterBatteryV)
-                ? "WAIT VOLTAGE HEADROOM"
-                : previousPower < 0.01 || previousPower >= 0.98 ? "WAIT UNSATURATED POWER"
-                : !finite(fastMeasuredRPM) ? "WAIT FAST RPM"
-                : calPhase == CalPhase.VERIFY && (!speedObserver.valid || !finite(filteredRPM))
-                ? "WAIT PREDICTIVE OBSERVER"
-                : Math.abs(actualRPM - fastMeasuredRPM) > 100 ? "WAIT RAW VS FAST RPM"
-                : null;
+                  ? "WAIT VOLTAGE HEADROOM"
+                  : previousPower < 0.01 || previousPower >= 0.98 ? "WAIT UNSATURATED POWER"
+                    : !finite(fastMeasuredRPM) ? "WAIT FAST RPM"
+                      : calPhase == CalPhase.VERIFY && (!speedObserver.valid || !finite(filteredRPM))
+                        ? "WAIT PREDICTIVE OBSERVER"
+                        : Math.abs(actualRPM - fastMeasuredRPM) > 100 ? "WAIT RAW VS FAST RPM"
+                          : null;
         if (waitReason != null) {
             calEvidence.reset(waitReason);
             return;
@@ -1971,7 +2029,7 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
         double maxStep = calPhase == CalPhase.VERIFY ? CAL_VERIFY_MAX_STEP_V : CAL_MAX_STEP_V;
         double next = voltageAudit.clip("CAL_HOLD_CORRECTION",
                 calVoltage + voltageAudit.clip("CAL_CORRECTION_STEP", error * voltsPerRPM,
-                -maxStep, maxStep), CAL_MIN_V, CAL_MAX_V);
+                        -maxStep, maxStep), CAL_MIN_V, CAL_MAX_V);
         calCorrectionV = next - calVoltage;
         if (!voltageAudit.number("CAL_CORRECTED_HOLD_FINITE", next)
                 || voltageAudit.below("CAL_CORRECTION_MIN_CHANGE", Math.abs(calCorrectionV), 0.0001)) {
@@ -2060,7 +2118,7 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
             currentMin = Math.min(currentMin, amps); currentMax = Math.max(currentMax, amps);
             if (currentMax - currentMin > LIVE_MAX_CURRENT_RANGE_A
                     || audit.above("LIVE_WINDOW_BATTERY_SPAN", batteryMax - batteryMin,
-                            EVIDENCE_MAX_BATTERY_RANGE_V)) {
+                    EVIDENCE_MAX_BATTERY_RANGE_V)) {
                 reset("REJECT LIVE VOLTAGE / CURRENT CHANGE"); return false;
             }
             if (startNs == 0) {
@@ -2157,7 +2215,7 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
         // attempted dry fire. Uncommanded impacts are detected via speed/current.
         boolean disturbed = interferenceLatched || shooterInterference()
                 || (gateOpenCommandNs != 0 && (gateClosedCommandNs < gateOpenCommandNs
-                        || now - gateClosedCommandNs < LIVE_POST_SHOT_FREEZE_NS))
+                || now - gateClosedCommandNs < LIVE_POST_SHOT_FREEZE_NS))
                 || currentLimited || currentDutyCap < 0.99
                 || !voltageValid || voltageAudit.below("LIVE_LOADED_BATTERY_MIN", shooterBatteryV, EVIDENCE_MIN_BATTERY_V)
                 || !finite(shooterCurrentA) || shooterCurrentA < 0
@@ -2354,7 +2412,7 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
     }
 
     private static HoldVoltageResult checkHoldVoltage(double baseV, double plateauRPM,
-                                                       double kv, double batteryV) {
+                                                      double kv, double batteryV) {
         HoldVoltageResult r = new HoldVoltageResult(baseV, plateauRPM, kv, batteryV);
         r.checks.enabled = true;
         if (!r.checks.number("HOLD_BASE_FINITE", baseV) || !finite(plateauRPM) || !finite(kv) || kv <= 0
@@ -2423,7 +2481,7 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
         try {
             boolean pass = r.failure == null
                     && new BigDecimal(r.decimalCandidate).subtract(
-                    new BigDecimal("6.875525803313474957468066324")).abs()
+                            new BigDecimal("6.875525803313474957468066324")).abs()
                     .compareTo(new BigDecimal("0.000000001")) <= 0;
             calMathSelfTest = pass ? "PASS" : "FAIL EXPECTED 6.875525803V " + r.status();
         } catch (NumberFormatException e) {
@@ -2705,7 +2763,12 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
             measurementValid = finite(rawTicksPerSec);
         } catch (RuntimeException ignored) { }
         long now = System.nanoTime();
-        modelDisturbance = gatePushing || gateRequested()
+        if (intakeReverseActive) {
+            updateIntakeReverseSample(now, sampleStartNs, encoderSampleNs, elapsed,
+                    rawTicksPerSec, position, measurementValid, previousPower);
+            return;
+        }
+        modelDisturbance = shakeInterfering(now) || gatePushing || gateRequested()
                 || (gateOpenCommandNs != 0 && now - gateOpenCommandNs < 650_000_000L);
         if (measurementValid) {
             if (priorEncoderSampleNs != 0)
@@ -2713,6 +2776,16 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
             priorEncoderSampleNs = encoderSampleNs;
             actualRPM = Math.abs(rawTicksPerSec) * 60.0 / TICKS_PER_MOTOR_REV;
             updateRPMEstimates(encoderSampleNs, position);
+            if (intakeReverseStopping) {
+                double stopRPM = estimateSignedRPM(INTAKE_REVERSE_WINDOW_NS);
+                if (finite(stopRPM) && Math.abs(stopRPM) <= INTAKE_REVERSE_STOP_RPM
+                        && actualRPM <= INTAKE_REVERSE_STOP_RPM) {
+                    if (intakeReverseStoppedSinceNs == 0) intakeReverseStoppedSinceNs = now;
+                    if (now - intakeReverseStoppedSinceNs >= INTAKE_REVERSE_STOP_STABLE_NS) {
+                        intakeReverseStopping = false;
+                    }
+                } else intakeReverseStoppedSinceNs = 0;
+            }
             double useKv = modelTrial ? trialKv : modelKv;
             double useTau = modelTrial ? trialTau : modelTau;
             double useHold = modelTrial ? calVoltage : effectiveHoldingVoltage();
@@ -2725,6 +2798,7 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
                 filterInitialized = finite(fastMeasuredRPM);
             }
         } else {
+            intakeReverseStoppedSinceNs = 0;
             actualRPM = averageRPM = filteredRPM = fastMeasuredRPM = Double.NaN;
             speedObserver.reset();
             filterInitialized = false;
@@ -2819,8 +2893,8 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
             if (shooterOn && (!shooterCalActive || calPhase != CalPhase.COAST)) {
                 requestedShooterV = shooterCalActive
                         ? (calPhase == CalPhase.MODEL_LOW ? lowVoltage
-                        : calPhase == CalPhase.FIXED || calPhase == CalPhase.MODEL_HIGH
-                        ? calVoltage : normalShooterVoltage(calVoltage))
+                           : calPhase == CalPhase.FIXED || calPhase == CalPhase.MODEL_HIGH
+                             ? calVoltage : normalShooterVoltage(calVoltage))
                         : normalShooterVoltage(feedforwardVoltage());
                 // Add only a temporary, count-confirmed recovery voltage.
                 // The existing ramp/current/duty/overspeed protection is still
@@ -2914,17 +2988,21 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
     private void updateDriverReadiness(long now) {
         boolean allowed = shooterOn && !shooterFault && !shooterCalActive && !overspeedCoasting
                 && !currentLimited && currentDutyCap >= 0.99
-                && !gatePushing && !gateRequested() && !gateResetting(now)
-                && driverMeasurementsFresh(now);
+                && !shakeActive() && !gatePushing
+                && !gateRequested() && !gateResetting(now) && driverMeasurementsFresh(now);
         driverReadiness.update(now, allowed, targetRPM, averageRPM, fastMeasuredRPM);
     }
 
     private String driverReadyStatus(long now) {
         if (shooterFault) return "SHOOTER FAULT";
+        if (intakeReverseActive) return intakeReverse.status();
+        if (intakeReverseStopping) return "INTAKE DONE - STOPPING WHEEL";
         if (!shooterOn) return "SHOOTER OFF";
         if (shooterCalActive) return "CALIBRATING";
         if (targetRPM <= 0) return "TARGET 0";
         if (overspeedCoasting) return "OVERSPEED - COAST";
+        if (shakeActive()) return "SHAKING - WAIT";
+        if (shakeYBlocked && gateRequested()) return "RELEASE Y - PRESS AGAIN";
         if (gatePushing || gateRequested()) return "FIRING";
         if (gateResetting(now)) return "RECOVERING RPM";
         if (currentLimited || currentDutyCap < 0.99) return "CURRENT LIMITED";
@@ -3007,9 +3085,10 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
     }
 
     private boolean testRobotStill() {
-        return intakeMode == IntakeMode.OFF
-                && !(gamepad1.x || gamepad2.x || gamepad1.dpad_left || gamepad2.dpad_left
-                     || gamepad1.dpad_right || gamepad2.dpad_right)
+        return !shakeInterfering(System.nanoTime()) && intakeMode == IntakeMode.OFF
+                && !(gamepad1.x || gamepad2.x
+                // || gamepad1.dpad_left || gamepad2.dpad_left // Reverse intake disabled.
+                || gamepad1.dpad_right || gamepad2.dpad_right)
                 && Math.abs(gamepad1.left_stick_x) <= DRIVE_DEADBAND
                 && Math.abs(gamepad2.left_stick_x) <= DRIVE_DEADBAND
                 && Math.abs(gamepad1.left_stick_y) <= DRIVE_DEADBAND
@@ -3103,7 +3182,7 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
                     + "cal_phase,cal_event,cal_evidence_status,cal_blocks,cal_measured_rpm,cal_adjustments,"
                     + "live_trim_v,live_status,live_event,live_blocks,live_measured_rpm,reference_v,"
                     + "gate_last_open_ms,gate_last_close_ms,gate_last_pulse_ms,gate_resetting,"
-                    + "measured_fast_rpm,kalman_rpm,predicted_rpm,model_kv_v_per_rpm,model_tau_s,fit_rmse_rev,strength,current_limited,model_verified,innovation_ticks,shot_test_eligible,shot_status,shot_recovery_ms,shot_measured_min_rpm,shot_measured_max_rpm,level_scored,level_best,model_health,quiet_nis,health_mean_nis,health_mean_error_ticks,health_bad_s,loop_interval_ms,encoder_gap_ms,encoder_read_ms,sample_to_command_ms,power_write_ms,timing_slow,assumed_prediction_ms,shooter_storage_status,cal_build,trial_fit_status,trial_fit_kv,trial_fit_tau_s,trial_fit_best_tau_s,trial_fit_rmse_limit_rev,trial_fit_low_rpm,trial_fit_high_rpm,trial_fit_samples,cal_fit_source,trial_fit_delta_rpm,trial_fit_abs_limit_rev,trial_fit_dynamic_limit_rev,trial_fit_relative_error,trial_fit_arithmetic,trial_trace_span_s,trial_trace_max_gap_s,trial_trace_min_v,trial_trace_max_v,trial_trace_bad_index,cal_model_retries,cal_retry_reason,cal_reject_count,cal_last_reject,cal_best_blocks,cal_last_rejected_blocks,cal_last_block_min_rpm,cal_last_block_max_rpm,cal_phase_elapsed_s,cal_correction_error_rpm,cal_correction_slope,cal_correction_delta_v,cal_low_voltage,cal_current_duty_cap,cal_status,cal_end_phase,cal_total_elapsed_s,trial_fit_compute_ms,hold_check_status,hold_input_v,hold_input_rpm,hold_input_kv,hold_input_battery_v,hold_correction_v,hold_primitive_v,hold_decimal_v,hold_command_v,hold_min_v,hold_max_v,hold_headroom_v,cal_math_selftest,cal_selftest_primitive_v,cal_selftest_decimal_v,voltage_sample_id,voltage_read_started_ns,voltage_read_finished_ns,voltage_last_valid_ns,voltage_raw_sensor_values,voltage_raw_selected_v,voltage_previous_cache_v,voltage_read_status,voltage_loop_ns,voltage_comparisons,hold_check_ns,hold_battery_sample_id,hold_range_comparisons,stored_hold_load_comparisons,verify_restart_count,verify_correction_count,verify_settle_s,verify_initial_hold_v,verify_previous_hold_v,driver_ready,driver_ready_status,effective_hold_2550_v,live_window_applied_v,live_window_trend_rpm_s,live_estimated_target_v,live_correction_v,live_trim_steps,live_count_block1_rpm,live_count_block1_residual_rpm,live_count_block2_residual_rpm,live_count_decay_factor,live_count_estimate_span_s,shot_assist_v,shot_assist_status,shot_assist_peak_drop_rpm,shot_assist_deficit_rpm,shot_assist_extra_gain_v_per_rpm\n");
+                    + "measured_fast_rpm,kalman_rpm,predicted_rpm,model_kv_v_per_rpm,model_tau_s,fit_rmse_rev,strength,current_limited,model_verified,innovation_ticks,shot_test_eligible,shot_status,shot_recovery_ms,shot_measured_min_rpm,shot_measured_max_rpm,level_scored,level_best,model_health,quiet_nis,health_mean_nis,health_mean_error_ticks,health_bad_s,loop_interval_ms,encoder_gap_ms,encoder_read_ms,sample_to_command_ms,power_write_ms,timing_slow,assumed_prediction_ms,shooter_storage_status,cal_build,trial_fit_status,trial_fit_kv,trial_fit_tau_s,trial_fit_best_tau_s,trial_fit_rmse_limit_rev,trial_fit_low_rpm,trial_fit_high_rpm,trial_fit_samples,cal_fit_source,trial_fit_delta_rpm,trial_fit_abs_limit_rev,trial_fit_dynamic_limit_rev,trial_fit_relative_error,trial_fit_arithmetic,trial_trace_span_s,trial_trace_max_gap_s,trial_trace_min_v,trial_trace_max_v,trial_trace_bad_index,cal_model_retries,cal_retry_reason,cal_reject_count,cal_last_reject,cal_best_blocks,cal_last_rejected_blocks,cal_last_block_min_rpm,cal_last_block_max_rpm,cal_phase_elapsed_s,cal_correction_error_rpm,cal_correction_slope,cal_correction_delta_v,cal_low_voltage,cal_current_duty_cap,cal_status,cal_end_phase,cal_total_elapsed_s,trial_fit_compute_ms,hold_check_status,hold_input_v,hold_input_rpm,hold_input_kv,hold_input_battery_v,hold_correction_v,hold_primitive_v,hold_decimal_v,hold_command_v,hold_min_v,hold_max_v,hold_headroom_v,cal_math_selftest,cal_selftest_primitive_v,cal_selftest_decimal_v,voltage_sample_id,voltage_read_started_ns,voltage_read_finished_ns,voltage_last_valid_ns,voltage_raw_sensor_values,voltage_raw_selected_v,voltage_previous_cache_v,voltage_read_status,voltage_loop_ns,voltage_comparisons,hold_check_ns,hold_battery_sample_id,hold_range_comparisons,stored_hold_load_comparisons,verify_restart_count,verify_correction_count,verify_settle_s,verify_initial_hold_v,verify_previous_hold_v,driver_ready,driver_ready_status,effective_hold_2550_v,live_window_applied_v,live_window_trend_rpm_s,live_estimated_target_v,live_correction_v,live_trim_steps,live_count_block1_rpm,live_count_block1_residual_rpm,live_count_block2_residual_rpm,live_count_decay_factor,live_count_estimate_span_s,shot_assist_v,shot_assist_status,shot_assist_peak_drop_rpm,shot_assist_deficit_rpm,shot_assist_extra_gain_v_per_rpm,intake_motor_command,gate_servo_command,intake_reverse_active,intake_reverse_stopping,intake_reverse_phase,intake_reverse_target_rpm,intake_reverse_signed_rpm,intake_reverse_feed_allowed,intake_reverse_status,shake_phase,shake_status,shake_reference_yaw_deg,shake_yaw_deg,shake_error_deg,shake_peak_excursion_deg,shake_duration_ms\n");
             logStartNs = logFlushNs = System.nanoTime();
             voltageAudit.clear();
             voltageAudit.enabled = true;
@@ -3162,12 +3241,12 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
                     + "," + calEvidence.lastReject + "," + calEvidence.bestBlocks + "," + calEvidence.lastRejectedBlocks
                     + "," + calLastBlockMin + "," + calLastBlockMax
                     + "," + (calPhaseStartNs == 0 ? Double.NaN
-                        : ((calEndNs != 0 ? calEndNs : now) - calPhaseStartNs) / 1e9)
+                    : ((calEndNs != 0 ? calEndNs : now) - calPhaseStartNs) / 1e9)
                     + "," + calCorrectionError + "," + calCorrectionSlope + "," + calCorrectionV
                     + "," + lowVoltage + "," + currentDutyCap
                     + "," + shooterCalStatus + "," + calEndPhase
                     + "," + (calStartNs == 0 ? Double.NaN
-                        : ((calEndNs != 0 ? calEndNs : now) - calStartNs) / 1e9)
+                    : ((calEndNs != 0 ? calEndNs : now) - calStartNs) / 1e9)
                     + "," + lastFitComputeMs
                     + "," + lastHoldCheck.status() + "," + lastHoldCheck.baseV
                     + "," + lastHoldCheck.plateauRPM + "," + lastHoldCheck.kv
@@ -3190,7 +3269,17 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
                     + "," + liveFirstBlockRPM + "," + liveResidual1 + "," + liveResidual2
                     + "," + liveDecayFactor + "," + liveEstimateSpan
                     + "," + shotAssist.boostV + "," + shotAssist.status + "," + shotAssist.peakDrop
-                    + "," + shotAssist.deficitRPM + "," + shotAssist.extraGain + "\n");
+                    + "," + shotAssist.deficitRPM + "," + shotAssist.extraGain
+                    + "," + intakeMotorCommand + "," + gateCommandPosition
+                    + "," + intakeReverseActive + "," + intakeReverseStopping + "," + intakeReverse.phase
+                    + "," + INTAKE_REVERSE_SHOOTER_RPM + "," + intakeSignedRPM
+                    + "," + intakeReverse.feedAllowed + "," + intakeReverse.status()
+                    + "," + shakePhase + "," + shakeStatus + "," + shakeReferenceYaw
+                    + "," + (shakeImuFresh(now) ? imuYaw : Double.NaN)
+                    + "," + (shakeActive() && shakeImuFresh(now) && finite(shakeReferenceYaw)
+                    ? headingDelta(shakeReferenceYaw, imuYaw) : shakeFinalError)
+                    + "," + shakePeakExcursion + "," + (shakeStartNs == 0 ? Double.NaN
+                    : ((shakeActive() ? now : shakeFinishedNs) - shakeStartNs) / 1e6) + "\n");
             // Write the full fit-time verdict once. Keep its time/ID and
             // numeric summary on later samples without repeating a long trace.
             loggedHoldCheckNs = lastHoldCheckNs;
@@ -3219,25 +3308,212 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
         }
     }
 
-    private void updateIntakeAndServos() {
+    // Separate reverse-only PI loop. All signed speeds use the FTC motor's
+    // logical direction: positive is the existing forward shooting direction.
+    // Never use the 2550-RPM forward model at 200 RPM in reverse.
+    private static final class IntakeReverseControl {
+        enum Phase { OFF, BRAKING, WAIT_GATE, REVERSE, FAULT }
+        Phase phase = Phase.OFF;
+        long startNs, phaseNs, stillSinceNs, slowSinceNs;
+        double integralV;
+        boolean feedAllowed, reachedReverseSpeed;
+        String fault = "";
+
+        void begin(long now) {
+            phase = Phase.BRAKING;
+            startNs = phaseNs = now;
+            stillSinceNs = slowSinceNs = 0;
+            integralV = 0;
+            feedAllowed = reachedReverseSpeed = false;
+            fault = "";
+        }
+        void stop() { phase = Phase.OFF; feedAllowed = false; integralV = 0; }
+        void fail(String why) { phase = Phase.FAULT; feedAllowed = false; fault = why; }
+        String status() {
+            switch (phase) {
+                case BRAKING: return "INTAKE - STOPPING FLYWHEEL";
+                case WAIT_GATE: return "INTAKE - WAIT FOR GATE";
+                case REVERSE: return feedAllowed ? "INTAKE - REVERSE RUNNING" : "INTAKE - SPINNING REVERSE";
+                case FAULT: return "INTAKE FAULT: " + fault;
+                default: return "OFF";
+            }
+        }
+        // Returns positive reverse VOLTAGE magnitude; caller applies minus sign.
+        double step(long now, double dt, double rawSigned, double signed,
+                    double target, double maxV, boolean gateBusy, boolean limited) {
+            if (phase == Phase.OFF || phase == Phase.FAULT) return 0;
+            if (!finite(rawSigned) || !finite(dt) || dt <= 0 || dt > 0.30
+                    || !finite(target) || target < 50 || target > 500
+                    || !finite(maxV) || maxV <= 0) {
+                fail("INVALID SPEED / TIMING / SETTING"); return 0;
+            }
+            if (phase == Phase.BRAKING) {
+                if (now - startNs > INTAKE_REVERSE_BRAKE_TIMEOUT_NS) {
+                    fail("FLYWHEEL DID NOT STOP"); return 0;
+                }
+                if (finite(signed) && Math.abs(signed) <= INTAKE_REVERSE_STOP_RPM
+                        && Math.abs(rawSigned) <= INTAKE_REVERSE_STOP_RPM) {
+                    if (stillSinceNs == 0) stillSinceNs = now;
+                    if (now - stillSinceNs >= INTAKE_REVERSE_STOP_STABLE_NS) {
+                        phase = Phase.WAIT_GATE;
+                        phaseNs = now;
+                    }
+                } else stillSinceNs = 0;
+                return 0;
+            }
+            if (phase == Phase.WAIT_GATE) {
+                if (gateBusy || limited) return 0;
+                if (!finite(signed) || Math.abs(signed) > INTAKE_REVERSE_STOP_RPM
+                        || Math.abs(rawSigned) > INTAKE_REVERSE_STOP_RPM) {
+                    phase = Phase.BRAKING; stillSinceNs = 0; return 0;
+                }
+                phase = Phase.REVERSE; phaseNs = now;
+            }
+            if (!finite(signed)) { fail("SIGNED ENCODER WINDOW LOST"); return 0; }
+            if (signed > 80 || rawSigned > 180) { fail("WRONG ROTATION DIRECTION"); return 0; }
+            if (signed < -(target + 150) || rawSigned < -(target + 250)) {
+                fail("REVERSE OVERSPEED"); return 0;
+            }
+            double speed = -signed;
+            // Hysteresis: avoid repeatedly turning the intake on/off for one tick.
+            if (feedAllowed && speed < target * 0.25) feedAllowed = false;
+            if (speed >= target * 0.65) { feedAllowed = true; reachedReverseSpeed = true; }
+            if (speed < target * 0.25 || !feedAllowed) {
+                if (slowSinceNs == 0) slowSinceNs = now;
+            } else slowSinceNs = 0;
+            if ((!reachedReverseSpeed && now - phaseNs > INTAKE_REVERSE_SPIN_TIMEOUT_NS)
+                    || (slowSinceNs != 0 && now - slowSinceNs > INTAKE_REVERSE_SPIN_TIMEOUT_NS)) {
+                fail("REVERSE SPEED NOT REACHED"); return 0;
+            }
+            if (limited || gateBusy) { feedAllowed = false; return 0; }
+            double error = target - speed;
+            // Bounded PI with anti-windup. Low-voltage, low-duty reverse only.
+            double base = 0.8 + 0.003 * error;
+            double candidate = base + integralV;
+            if ((candidate < maxV || error < 0) && (candidate > 0 || error > 0))
+                integralV = Range.clip(integralV + 0.006 * error * Math.min(dt, 0.08), -1.0, maxV);
+            return Range.clip(base + integralV, 0.0, maxV);
+        }
+    }
+
+    private void syncIntakeShooter() {
+        // Preserve the existing 10-second intake timeout, including brake time.
         if (intakeMode != IntakeMode.OFF && intakeTimer.seconds() >= INTAKE_TIMEOUT_S) {
             intakeMode = IntakeMode.OFF;
             intakeTimedOut = true;
             intakeRequireRelease = true;
             intakeReversalPending = false;
         }
-        if (intakeReversalPending && reversalTimer.seconds() < INTAKE_REVERSE_PAUSE_S) {
-            ballPusher.setPower(0.0);
-        } else if (intakeMode == IntakeMode.FORWARD) {
-            intakeReversalPending = false;
-            ballPusher.setPower(1.0);
-        } else if (intakeMode == IntakeMode.REVERSE) {
-            intakeReversalPending = false;
-            ballPusher.setPower(-1.0);
-        } else {
-            ballPusher.setPower(0.0);
+        if (shooterCalActive || calibrationBlockedThisLoop) {
+            if (gamepad1.x || gamepad2.x) intakeRequireRelease = true;
+            intakeMode = IntakeMode.OFF;
         }
+        boolean requested = intakeMode != IntakeMode.OFF && !shooterFault;
+        if (requested && !intakeReverseActive) {
+            // Disable shooting immediately. Do not reset or save calibration.
+            shooterOn = false;
+            resetShooterControl();
+            shooter.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.BRAKE);
+            intakeReverseActive = true;
+            intakeReverseStopping = false;
+            intakeReverseStoppedSinceNs = 0;
+            intakeReverse.begin(System.nanoTime());
+            intakeSignedRPM = Double.NaN;
+            intakeOverCurrentSinceNs = 0;
+            shotTracking = false;
+            shotTestEligible = false;
+            shotStatus = "INTAKE - SHOT TEST CANCELLED";
+        } else if (!requested && intakeReverseActive) {
+            stopIntakeReverse();
+        }
+    }
+
+    private void stopIntakeReverse() {
+        shooterOn = false;
+        shooterPower = requestedShooterV = 0;
+        shooter.setPower(0);
+        // BRAKE at zero after intake stops; A explicitly restores normal FLOAT.
+        shooter.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.BRAKE);
+        ballPusher.setPower(0);
+        intakeMotorCommand = 0;
+        intakeReverseActive = false;
+        intakeReverseStopping = true;
+        intakeReverseStoppedSinceNs = 0;
+        if (intakeReverse.phase != IntakeReverseControl.Phase.FAULT) intakeReverse.stop();
+        intakeSignedRPM = Double.NaN;
+        speedObserver.reset();
+        modelHealth.pause();
+        rpmHistoryHead = rpmHistorySize = 0;
+        priorEncoderSampleNs = 0;
+        filterInitialized = false;
+        actualRPM = filteredRPM = fastMeasuredRPM = averageRPM = Double.NaN;
+        resetReadiness();
+        controlTimer.reset();
+        interferenceSinceSample = true;
+    }
+
+    private void updateIntakeReverseSample(long now, long sampleStartNs, long encoderSampleNs,
+                                           double elapsed, double rawTicks, int position, boolean valid, double previousPower) {
+        modelDisturbance = true;
+        modelHealth.pause();
+        predictedRPM = Double.NaN;
+        speedObserver.reset();
+        if (valid) {
+            if (priorEncoderSampleNs != 0) sampleGapMs = (encoderSampleNs - priorEncoderSampleNs) / 1e6;
+            priorEncoderSampleNs = encoderSampleNs;
+            actualRPM = Math.abs(rawTicks) * 60.0 / TICKS_PER_MOTOR_REV;
+            updateRPMEstimates(encoderSampleNs, position);
+            intakeSignedRPM = estimateSignedRPM(INTAKE_REVERSE_WINDOW_NS);
+        } else {
+            intakeSignedRPM = actualRPM = filteredRPM = fastMeasuredRPM = averageRPM = Double.NaN;
+            rpmHistoryHead = rpmHistorySize = 0;
+            filterInitialized = false;
+        }
+        updateShooterVoltage(now);
+        boolean voltageValid = validShooterVoltage(shooterBatteryV) && lastValidVoltageNs != 0
+                && System.nanoTime() - lastValidVoltageNs <= VOLTAGE_MAX_AGE_NS
+                && shooterBatteryV >= SHOOTER_LOW_BATTERY_STOP_V;
+        currentLimited = finite(shooterCurrentA) && shooterCurrentA > SHOOTER_CURRENT_SOFT_A;
+        if (currentLimited) {
+            if (intakeOverCurrentSinceNs == 0) intakeOverCurrentSinceNs = now;
+        } else intakeOverCurrentSinceNs = 0;
+        if (!valid || !voltageValid || !finite(shooterCurrentA) || shooterCurrentA < 0)
+            intakeReverse.fail("ENCODER / BATTERY / CURRENT SENSOR");
+        else if (intakeOverCurrentSinceNs != 0 && now - intakeOverCurrentSinceNs >= SHOOTER_CURRENT_TRIP_NS)
+            intakeReverse.fail("OVER CURRENT");
+        double reverseV = intakeReverse.step(now, elapsed, rawTicks * 60.0 / TICKS_PER_MOTOR_REV,
+                intakeSignedRPM, INTAKE_REVERSE_SHOOTER_RPM,
+                voltageValid ? Math.min(INTAKE_REVERSE_MAX_V, INTAKE_REVERSE_MAX_DUTY * shooterBatteryV) : 0,
+                gatePushing || gateResetting(now), currentLimited);
+        requestedShooterV = -reverseV;
+        shooterPower = voltageValid ? -Range.clip(reverseV / shooterBatteryV, 0, INTAKE_REVERSE_MAX_DUTY) : 0;
+        if (intakeReverse.phase == IntakeReverseControl.Phase.FAULT) {
+            shooterFault = true;
+            shooterFaultReason = intakeReverse.status();
+            intakeMode = IntakeMode.OFF;
+            intakeRequireRelease = true;
+            shooterPower = requestedShooterV = 0;
+        }
+        long writeStart = System.nanoTime();
+        sampleToCommandMs = valid ? (writeStart - encoderSampleNs) / 1e6 : Double.NaN;
+        shooter.setPower(shooterPower);
+        powerWriteMs = (System.nanoTime() - writeStart) / 1e6;
+        shotAssist.reset(gateOpenCommandNs, "INTAKE REVERSE");
+        resetReadiness();
+        logShooterSample(now, sampleStartNs, encoderSampleNs, elapsed, rawTicks,
+                position, valid, previousPower, voltageValid);
+        if (shooterFault) stopIntakeReverse();
+    }
+
+    private void updateIntakeAndServos() {
         updateGate(System.nanoTime());
+        // Feed only after confirmed reverse rotation. No intake while the
+        // flywheel is still forward-spinning, braking, or faulted.
+        double requestedIntakePower = intakeReverseActive && intakeReverse.feedAllowed
+                && !currentLimited && !shooterFault && !gatePushing && !gateResetting(System.nanoTime())
+                && intakeMode == IntakeMode.FORWARD ? 1.0 : 0.0;
+        ballPusher.setPower(requestedIntakePower);
+        intakeMotorCommand = requestedIntakePower;
     }
 
     private boolean gateResetting(long now) {
@@ -3245,31 +3521,31 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
                 && now - gateClosedCommandNs < GATE_RESET_MS * 1_000_000L;
     }
 
-    // Non-blocking one-shot gate. A combined Y rising edge = one pulse.
-    // Release cannot cut a pulse short. Busy presses are ignored, not queued.
-    // Holding either Y cannot cause a repeat. There is no RPM interlock.
+    // Original fixed gate pulse/reset. No lift, pre-shot or adjustment.
+    // A Y press during intake or shake is ignored, not queued.
     private void updateGate(long now) {
         boolean held = gateRequested();
-        boolean pressed = held && !gateYWasHeld;
+        boolean pressed = held && !gateYWasHeld && !shakeActive()
+                && !intakeReverseActive && !intakeReverseStopping && !(gamepad1.x || gamepad2.x);
+        shakeYBlocked = held && (shakeActive() || shakeYBlocked);
         gateYWasHeld = held;
         if (gatePushing) {
             if (now - gateOpenCommandNs >= GATE_OPEN_MS * 1_000_000L) {
-                gate.setPosition(GATE_CLOSED);
+                commandGatePosition(GATE_CLOSED);
                 gateClosedCommandNs = System.nanoTime();
-                lastGatePulseMs = (gateClosedCommandNs - gateOpenCommandNs) / 1.0e6;
+                lastGatePulseMs = (gateClosedCommandNs - gateOpenCommandNs) / 1e6;
                 gatePushing = false;
                 interferenceSinceSample = true;
             }
             return;
         }
-        if (pressed && !gateResetting(now)) {
-            // Send only one position command per transition; travel changes
-            // apply on the next pulse rather than during the current stroke.
-            gate.setPosition(gateOpenPosition());
+        if (gateResetting(now)) return;
+        if (pressed) {
+            commandGatePosition(gateOpenPosition());
             gateOpenCommandNs = System.nanoTime();
             gatePushing = true;
             interferenceSinceSample = true;
-        }
+        } else commandGatePosition(GATE_CLOSED);
     }
 
     private void updateDrive() {
@@ -3287,7 +3563,7 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
         if (Math.abs(forward) < DRIVE_DEADBAND) forward = 0;
         if (Math.abs(strafe) < DRIVE_DEADBAND) strafe = 0;
         if (Math.abs(turn) < DRIVE_DEADBAND) turn = 0;
-        // Front-facing stick buttons replace rear triggers.
+        // Keep existing stick-button precision modes; R2 overrides both below.
         precisionDrive = gamepad1.left_stick_button || gamepad2.left_stick_button;
         precisionTurn = gamepad1.right_stick_button || gamepad2.right_stick_button;
 
@@ -3296,6 +3572,8 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
         boolean movingManually = p1 > DRIVE_DEADBAND || p2 > DRIVE_DEADBAND;
         boolean aimHeld = gamepad1.dpad_right || gamepad2.dpad_right;
         if (movingManually) lastManualMotionNs = now;
+
+        if (updateShakeDrive(now, movingManually, aimHeld)) return;
 
         if (!aimHeld) {
             if (aimWasHeld || aimPhase != AimPhase.IDLE) cancelAim(now);
@@ -3329,7 +3607,8 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
         updateVision(now, cameraStationary);
 
         if (!autoActive) {
-            applyDrive(forward, strafe, turn);
+            boolean r2Precision = gamepad1.right_trigger > 0.10 || gamepad2.right_trigger > 0.10;
+            applyDrive(forward, strafe, turn, r2Precision);
             return;
         }
 
@@ -3432,6 +3711,209 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
             default:
                 applyDrive(0, 0, 0);
         }
+    }
+
+    private boolean updateShakeDrive(long now, boolean movingManually, boolean aimHeld) {
+        // L2 owns the drivetrain only during an accepted, bounded shake.
+        // Joysticks always win; a shake cannot start while the gate is busy.
+        boolean shakeHeld = shakeRequested();
+        boolean shakePressed = shakeHeld && !shakeWasHeld;
+        shakeWasHeld = shakeHeld;
+        if (shakeActive()) {
+            if (movingManually) {
+                finishShake("CANCELLED - MANUAL / RE-AIM", now);
+            } else {
+                aimNeedsRelease = aimHeld;
+                aimWasHeld = false;
+                lastManualMotionNs = now;
+                runShake(now);
+                updateVision(now, false);
+                return true;
+            }
+        } else if (shakePressed) {
+            shakeFinalError = Double.NaN;
+            if (movingManually) {
+                shakeStatus = "CENTER STICKS - PRESS L2 AGAIN";
+            } else if (gateRequested() || gatePushing || gateResetting(now)) {
+                shakeStatus = "GATE BUSY - PRESS L2 AGAIN";
+            } else if (!shakeImuFresh(now)) {
+                shakeStatus = "IMU UNAVAILABLE - NO SHAKE";
+            } else if (aimPhase == AimPhase.TURN_STEP || aimPhase == AimPhase.STEP_SETTLE) {
+                shakeStatus = "AIM BUSY - PRESS L2 AGAIN";
+            } else {
+                // Cancel vision steering and preserve the original zero-power
+                // mode. A still robot can shake even with aim held at DONE.
+                cancelAim(now);
+                aimNeedsRelease = aimHeld;
+                aimWasHeld = false;
+                lockedHive = null;
+                aimStatus = "SHAKE - HEADING CONTROL";
+                lastManualMotionNs = now;
+                beginShake(now);
+                updateVision(now, false);
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private boolean shakeRequested() {
+        return gamepad1.left_trigger > SHAKE_TRIGGER_THRESHOLD
+                || gamepad2.left_trigger > SHAKE_TRIGGER_THRESHOLD;
+    }
+
+    private boolean shakeActive() {
+        return shakePhase != ShakePhase.IDLE;
+    }
+
+    private boolean shakeInterfering(long now) {
+        return shakeActive() || (!shooterCalActive && shakeRequested() && !shakeWasHeld)
+                || (shakeFinishedNs != 0 && now - shakeFinishedNs < SHAKE_DISTURBANCE_NS);
+    }
+
+    private boolean shakeImuFresh(long now) {
+        return imuValid && imuReadNs != 0 && now >= imuReadNs
+                && now - imuReadNs <= IMU_MAX_AGE_NS && finite(imuYaw) && finite(imuRate);
+    }
+
+    private void beginShake(long now) {
+        precisionDrive = precisionTurn = false;
+        applyDrive(0, 0, 0);
+        enableAimBrake();
+        shakePhase = ShakePhase.CAPTURE;
+        shakeStartNs = shakePhaseStartNs = now;
+        shakeStableSinceNs = shakeLastImuNs = 0;
+        shakeReferenceYaw = shakeFinalError = Double.NaN;
+        shakePhaseOriginYaw = Double.NaN;
+        shakePeakExcursion = 0;
+        shakeIncomplete = false;
+        shakeStatus = "SHAKE: CAPTURING IMU HEADING";
+        interferenceSinceSample = true;
+        clearPoseWindow();
+    }
+
+    private void startShakePhase(ShakePhase phase, long now) {
+        shakePhase = phase;
+        shakePhaseStartNs = now;
+        shakePhaseOriginYaw = imuYaw;
+        shakeStableSinceNs = 0;
+        shakeLastImuNs = 0;
+        shakeStatus = phase == ShakePhase.RIGHT ? "SHAKE: RIGHT"
+                : phase == ShakePhase.LEFT ? "SHAKE: LEFT" : "SHAKE: RETURNING";
+    }
+
+    // Only newly received IMU samples can advance the stability timer.
+    private boolean shakeStable(long minimumNs, boolean inBand) {
+        if (!inBand) {
+            shakeStableSinceNs = 0;
+            return false;
+        }
+        if (imuReadNs == shakeLastImuNs) return false;
+        shakeLastImuNs = imuReadNs;
+        if (shakeStableSinceNs == 0) shakeStableSinceNs = imuReadNs;
+        return imuReadNs - shakeStableSinceNs >= minimumNs;
+    }
+
+    // Called each drive loop; no sleeping and no separate IMU sampling thread.
+    private void runShake(long now) {
+        precisionDrive = precisionTurn = false;
+        if (!shakeImuFresh(now)) {
+            finishShake("IMU LOST - STOP / RE-AIM", now);
+            return;
+        }
+        if (now - shakeStartNs >= SHAKE_SESSION_TIMEOUT_NS) {
+            finishShake("SHAKE TIMEOUT - RE-AIM", now);
+            return;
+        }
+        if (shakePhase == ShakePhase.CAPTURE) {
+            applyDrive(0, 0, 0);
+            if (now - shakePhaseStartNs >= SHAKE_CAPTURE_TIMEOUT_NS) {
+                finishShake("NOT STILL - PRESS L2 AGAIN", now);
+                return;
+            }
+            // Capture a fresh, settled heading AFTER braking, before moving.
+            if (imuReadNs >= shakeStartNs
+                    && shakeStable(SHAKE_CAPTURE_STABLE_NS,
+                    Math.abs(imuRate) <= SHAKE_STILL_RATE_DEG_S)) {
+                shakeReferenceYaw = imuYaw;
+                startShakePhase(ShakePhase.LEFT, now);
+            } else return;
+        }
+
+        double offset = headingDelta(imuYaw, shakeReferenceYaw);
+        shakePeakExcursion = Math.max(shakePeakExcursion, Math.abs(offset));
+        if (Math.abs(offset) > SHAKE_MAX_EXCURSION_DEG) {
+            finishShake("SHAKE ANGLE LIMIT - RE-AIM", now);
+            return;
+        }
+
+        if (shakePhase == ShakePhase.RIGHT || shakePhase == ShakePhase.LEFT) {
+            double direction = shakePhase == ShakePhase.RIGHT ? -1.0 : 1.0;
+            double progress = direction * headingDelta(imuYaw, shakePhaseOriginYaw);
+            // Allow normal inertia immediately after reversing, but stop if
+            // the robot is clearly rotating opposite to the intended command.
+            if (now - shakePhaseStartNs > 150_000_000L && progress < -2.0) {
+                finishShake("IMU WRONG DIRECTION - RE-AIM", now);
+                return;
+            }
+            if (now - shakePhaseStartNs >= SHAKE_SWEEP_TIMEOUT_NS) {
+                shakeIncomplete = true; // Return if heading remains reliable.
+                startShakePhase(ShakePhase.RETURN, now);
+            } else if (direction * offset >= SHAKE_ANGLE_DEG - SHAKE_SWEEP_TOLERANCE_DEG) {
+                startShakePhase(shakePhase == ShakePhase.LEFT
+                        ? ShakePhase.RIGHT : ShakePhase.RETURN, now);
+            }
+        }
+        if (shakePhase == ShakePhase.RIGHT || shakePhase == ShakePhase.LEFT) {
+            // An intentionally quick reversal helps seat the ball.
+            // Positive manual turn = right; positive IMU yaw = left.
+            double direction = shakePhase == ShakePhase.RIGHT ? -1.0 : 1.0;
+            applyDrive(0, 0, AIM_TURN_SIGN * direction * SHAKE_SWEEP_POWER);
+            return;
+        }
+
+        if (shakePhase == ShakePhase.RETURN) {
+            double error = headingDelta(shakeReferenceYaw, imuYaw);
+            if (now - shakePhaseStartNs >= SHAKE_RETURN_TIMEOUT_NS) {
+                finishShake("RETURN TIMEOUT - RE-AIM", now);
+                return;
+            }
+            boolean inBand = Math.abs(error) <= SHAKE_RETURN_TOLERANCE_DEG;
+            if (shakeStable(SHAKE_RETURN_STABLE_NS,
+                    inBand && Math.abs(imuRate) <= SHAKE_STILL_RATE_DEG_S)) {
+                finishShake(shakeIncomplete ? "HEADING RESTORED - SHAKE INCOMPLETE"
+                        : "SHAKE DONE - HEADING RESTORED", now);
+                return;
+            }
+            // Brake inside the tolerance; do not chase gyro noise. If it
+            // drifts outside, use a bounded, rate-damped correction either way.
+            double direction = Math.signum(error);
+            double alongRate = direction * imuRate;
+            double stopLead = Math.min(1.0, Math.max(0, alongRate) * SHAKE_RETURN_COAST_S);
+            if (inBand || Math.abs(error) <= SHAKE_RETURN_TOLERANCE_DEG + stopLead) {
+                applyDrive(0, 0, 0);
+            } else {
+                double power = Range.clip(SHAKE_RETURN_KP * Math.abs(error)
+                        - SHAKE_RETURN_KD * alongRate, SHAKE_RETURN_MIN_POWER, SHAKE_RETURN_MAX_POWER);
+                applyDrive(0, 0, AIM_TURN_SIGN * direction * power);
+            }
+        }
+    }
+
+    private void finishShake(String result, long now) {
+        applyDrive(0, 0, 0);
+        restoreDriveZeroBehavior();
+        shakeFinalError = shakeImuFresh(now) && finite(shakeReferenceYaw)
+                ? headingDelta(shakeReferenceYaw, imuYaw) : Double.NaN;
+        shakePhase = ShakePhase.IDLE;
+        shakeFinishedNs = now;
+        shakeStatus = result;
+        aimStatus = "SHAKE FINISHED - CHECK AIM";
+        settleEndNs = now + AIM_SETTLE_NS;
+        lastManualMotionNs = now;
+        interferenceSinceSample = true;
+        clearPoseWindow();
     }
 
     // Signed shortest heading difference, in degrees. Handles +180/-180 wrap.
@@ -3580,8 +4062,12 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
     }
 
     private void applyDrive(double forward, double strafe, double turn) {
-        double ds = precisionDrive ? PRECISION_SPEED : NORMAL_SPEED;
-        double ts = precisionTurn ? PRECISION_SPEED : NORMAL_SPEED;
+        applyDrive(forward, strafe, turn, false);
+    }
+
+    private void applyDrive(double forward, double strafe, double turn, boolean r2Precision) {
+        double ds = !r2Precision && precisionDrive ? PRECISION_SPEED : NORMAL_SPEED;
+        double ts = !r2Precision && precisionTurn ? PRECISION_SPEED : NORMAL_SPEED;
         // Apply each gain only to the longitudinal component, before shared
         // normalization so no motor exceeds +/-1 and wheel ratios are preserved.
         double fl = forward * ds * FRONT_LEFT_FORWARD_GAIN + turn * ts + strafe * ds;
@@ -3590,6 +4076,9 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
         double br = forward * ds * BACK_RIGHT_FORWARD_GAIN - turn * ts + strafe * ds;
         double max = Math.max(1.0, Math.max(Math.max(Math.abs(fl), Math.abs(bl)),
                 Math.max(Math.abs(fr), Math.abs(br))));
+        // Scale AFTER normalization so R2 caps every wheel at 25%, even
+        // during combined translation and rotation.
+        if (r2Precision) max /= PRECISION_SPEED;
         frontLeft.setPower(fl / max);
         backLeft.setPower(bl / max);
         frontRight.setPower(fr / max);
@@ -3871,8 +4360,8 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
             return;
         }
 
-        boolean flowerSettled = lastFlowerJogNs == 0
-                || now - lastFlowerJogNs >= AIM_SETTLE_NS;
+        boolean flowerSettled = lastFlowerMoveNs == 0
+                || now - lastFlowerMoveNs >= AIM_SETTLE_NS;
         if (!visionStable || latestPose == null || !flowerSettled
                 || now - latestPose.receiptNs > VISION_MAX_AGE_NS
                 || (imuValid && Math.abs(imuRate) > AIM_STATIONARY_RATE_DEG_S)) return;
@@ -3927,14 +4416,14 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
             telemetry.addLine(color("HIVE: NO VALID TARGET", "#FFD166"));
         } else {
             telemetry.addLine(color("HIVE: " + latestPose.name + " | " + latestPose.visibility
-                    + "% | " + (visionStable ? "STABLE EST" : "UNSTABLE"),
+                            + "% | " + (visionStable ? "STABLE EST" : "UNSTABLE"),
                     visionStable ? "#51DF99" : "#FFD166"));
             if (visionStable) {
                 telemetry.addLine(mono(String.format(Locale.US,
                         "CAM 3D %.1f | GROUND %.1f in", stableSlant, stableGround)));
                 String turn = Math.abs(stableBearing) <= AIM_DEADBAND_DEG ? "AIM CENTER"
                         : String.format(Locale.US, "TURN %s %.1f deg",
-                            stableBearing > 0 ? "LEFT" : "RIGHT", Math.abs(stableBearing));
+                        stableBearing > 0 ? "LEFT" : "RIGHT", Math.abs(stableBearing));
                 telemetry.addLine(mono(String.format(Locale.US, "SHOT EST %.1f in | %s",
                         stableDistance, turn)));
                 String side = movementGuide(stableX, STRAFE_GUIDE_DEADBAND_IN,
@@ -3997,7 +4486,7 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
                     double roll = detection.ftcPose.roll;
                     String orientation = !finite(roll) ? "UNKNOWN"
                             : Math.abs(roll) < 80 ? "UPRIGHT"
-                            : Math.abs(roll) >= 90 ? "INVERTED" : "TILTED";
+                              : Math.abs(roll) >= 90 ? "INVERTED" : "TILTED";
                     telemetry.addLine(mono(String.format(Locale.US,
                             "%s %d%% | %s | %+.1f deg%s",
                             name, cluster.percentClusterFound, orientation,
@@ -4024,25 +4513,30 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
         updateDriverReadiness(displayNowNs);
         String reason = driverReadyStatus(displayNowNs);
         String stateColor = "READY TO SHOOT".equals(reason) ? "#51DF99"
-                : shooterFault ? "#FF5964" : shooterOn ? "#FFD166" : "#9BA9BB";
+                : shooterFault ? "#FF5964" : (shooterOn || intakeReverseActive) ? "#FFD166" : "#9BA9BB";
         String batteryState = Double.isNaN(volts) ? "N/A"
                 : volts < CRITICAL_BATTERY_V ? "CRITICAL"
-                : volts < LOW_BATTERY_V ? "LOW" : "OK";
+                  : volts < LOW_BATTERY_V ? "LOW" : "OK";
         String batteryColor = Double.isNaN(volts) ? "#9BA9BB"
                 : volts < CRITICAL_BATTERY_V ? "#FF5964"
-                : volts < LOW_BATTERY_V ? "#FFD166" : "#51DF99";
+                  : volts < LOW_BATTERY_V ? "#FFD166" : "#51DF99";
 
         telemetry.clearAll();
         // The two critical driver lines come FIRST, with larger HTML text.
         telemetry.addLine(color("<big><big><b>" + reason + "</b></big></big>", stateColor));
         // 200 ms count-based measured RPM, never the target/model prediction.
-        double displayRPM = driverSampleFresh(displayNowNs) ? estimateRPM(RPM_DISPLAY_NS) : Double.NaN;
+        double displayRPM = driverSampleFresh(displayNowNs)
+                ? (intakeReverseActive ? intakeSignedRPM : estimateRPM(RPM_DISPLAY_NS)) : Double.NaN;
         String measText = finite(displayRPM) ? String.format(Locale.US, "%.0f", displayRPM) : "--";
         telemetry.addLine(color("<big><big><b>MEAS <big>" + measText
                 + "</big> RPM</b></big></big>", stateColor));
         telemetry.addLine(mono(String.format(Locale.US, "TARGET %.0f | AVG %s",
-                targetRPM, finite(averageRPM) ? String.format(Locale.US, "%.0f", averageRPM) : "--")));
+                intakeReverseActive ? -INTAKE_REVERSE_SHOOTER_RPM : targetRPM,
+                finite(averageRPM) ? String.format(Locale.US, "%.0f", intakeReverseActive ? intakeSignedRPM : averageRPM) : "--")));
         telemetry.addLine(color("<b>25879 | " + alliance + "</b> " + CAL_BUILD, "#55BBFF"));
+        telemetry.addLine(color("L2 | " + shakeStatus + (finite(shakeFinalError) && !shakeActive()
+                        ? String.format(Locale.US, " | err %+.1f deg", shakeFinalError) : ""),
+                shakeActive() ? "#FFD166" : shakeStatus.contains("RESTORED") ? "#51DF99" : "#55BBFF"));
         if (shooterFault) telemetry.addLine(color(shooterFaultReason, "#FF5964"));
         telemetry.addLine(color("SHOOTER STORAGE: " + shooterStorageStatus,
                 shooterModelSaved ? "#51DF99" : "#FFD166"));
@@ -4069,9 +4563,13 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
                 + modelHealth.status(!shooterFault, modelVerified, modelDisturbance, timingSlow));
         addVisionTelemetry(detailsPage);
         telemetry.addLine("INTAKE " + intakeStatusText() + " " + intakeCountdownText()
-                + " | GATE " + (gatePushing ? "OPEN" : gateResetting(System.nanoTime())
-                ? "RESET" : gateRequested() ? "RELEASE Y" : "READY")
+                + " | GATE " + (gatePushing ? "OPEN"
+                : gateResetting(System.nanoTime()) ? "RESET"
+                  : intakeReverseActive ? "CLOSED - INTAKE" : gateRequested() ? "RELEASE Y" : "READY")
                 + " | STICK " + status(stickOpen, "OPEN", "CLOSED"));
+        telemetry.addLine(color("FLOWERS: " + flowerStatus,
+                flowerServosReady ? "#51DF99" : "#FF5964"));
+        telemetry.addLine("B: BOTH UP/DOWN | LB+B: STICK");
         telemetry.addLine(mono(String.format(Locale.US, "PWR %.0f%% | BAT %sV ",
                 shooterPower * 100, fmt(volts, 1))) + color(batteryState, batteryColor));
         if (detailsPage) {
@@ -4154,15 +4652,21 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
                     "Hold ready: +/-%.0f avg, +/-%.0f fast | %dms",
                     DRIVER_READY_EXIT_AVG_RPM, DRIVER_READY_EXIT_FAST_RPM, DRIVER_READY_EXIT_NS / 1_000_000L)));
             telemetry.addLine("Strict shot-score readiness: " + rpmWaitReason());
-            telemetry.addLine(mono(String.format(Locale.US, "Gate open %.3f | travel %.3f | %d ms pulse",
-                    gateOpenPosition(), gateTravel, GATE_OPEN_MS)));
+            telemetry.addLine(mono(String.format(Locale.US, "Gate fixed %.3f | %d ms pulse",
+                    gateOpenPosition(), GATE_OPEN_MS)));
+            telemetry.addLine(mono(String.format(Locale.US,
+                    "Reverse target %.0f | signed RPM %.0f | intake cmd %+.0f",
+                    -INTAKE_REVERSE_SHOOTER_RPM, intakeSignedRPM, intakeMotorCommand)));
             if (finite(lastGatePulseMs)) telemetry.addLine(String.format(Locale.US,
                     "Last commanded gate pulse: %.0f ms", lastGatePulseMs));
             telemetry.addLine(mono(String.format(Locale.US,
                     "Drive gains FL %.2f BL %.2f FR %.2f BR %.2f",
                     FRONT_LEFT_FORWARD_GAIN, BACK_LEFT_FORWARD_GAIN,
                     FRONT_RIGHT_FORWARD_GAIN, BACK_RIGHT_FORWARD_GAIN)));
-            telemetry.addLine("GP" + driveController + " | L3/R3 precision | RB+Dpad gate trim");
+            telemetry.addLine(String.format(Locale.US,
+                    "SHAKE %s | yaw %+.2f | reference %+.2f | peak %.1f deg",
+                    shakePhase, imuYaw, shakeReferenceYaw, shakePeakExcursion));
+            telemetry.addLine("GP" + driveController + " | L2 shake | R2 25% | X intake + reverse");
         }
         telemetry.addLine("BACK: " + (detailsPage ? "MATCH" : "DETAILS") + " | Y: ONE SHOT");
         telemetry.update();
@@ -4170,6 +4674,8 @@ public class AndroidPredictiveShooterDualV2 extends LinearOpMode {
 
     private String intakeStatusText() {
         if (intakeTimedOut) return "AUTO OFF (10s)";
+        if (shooterFault && (gamepad1.x || gamepad2.x)) return "BLOCKED - SHOOTER FAULT";
+        if (intakeReverseActive && !intakeReverse.feedAllowed) return "WAIT FOR REVERSE";
         if (intakeMode == IntakeMode.FORWARD) return "FORWARD";
         if (intakeMode == IntakeMode.REVERSE) return "REVERSE";
         return "OFF";
