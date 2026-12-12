@@ -14,6 +14,7 @@ import com.qualcomm.robotcore.hardware.Servo;
 import com.qualcomm.robotcore.hardware.VoltageSensor;
 import com.qualcomm.robotcore.util.ElapsedTime;
 import com.qualcomm.robotcore.util.Range;
+import com.qualcomm.robotcore.util.RobotLog;
 
 import org.firstinspires.ftc.robotcore.external.navigation.AngleUnit;
 import org.firstinspires.ftc.robotcore.external.navigation.CurrentUnit;
@@ -25,7 +26,9 @@ import java.math.BigDecimal;
  * HELIX #25879 - New Shooter autonomous.
  * First three gate openings spaced 500 ms apart (nominal).
  * Balls mechanically self-feed; intake motor remains OFF throughout.
- * After shot 3 and gate reset, shake, restore IMU heading, wait 100 ms, shoot 4.
+ * After shot 3, attempt shake and heading restore; jog forward/back 1 inch; wait 100 ms and attempt shot 4.
+ * Recoverable step failures are logged and never terminate the whole routine.
+ * Stop all outputs after the path and remain active until the 30-second limit or STOP.
  * Drive backward to the shooting position before starting the flywheel.
  * Field path and INIT adjustments retained; both translation axes reversed.
  * Standalone runtime Predictive V2 controller extracted from R25; reads saved calibration.
@@ -35,7 +38,7 @@ public class AutoNewShooter extends LinearOpMode {
 
     // ---------- Driver-adjustable during INIT ----------
     private static final double DEFAULT_FIRST_FORWARD_IN = 8.0;
-    private static final double DEFAULT_SHOOTER_RPM = 2550.0;
+    private static final double DEFAULT_SHOOTER_RPM = 2530.0;
     // Original Auto Shooter distance reference (24 + 58 = 82 inches).
     // Keep the reference separate from the new 8-inch starting setting.
     private static final double DISTANCE_REFERENCE_IN = 24.0;
@@ -45,7 +48,11 @@ public class AutoNewShooter extends LinearOpMode {
     private boolean lastUp, lastDown, lastLeft, lastRight, lastA, lastB;
 
     private static final long FAST_SHOT_INTERVAL_MS = 500; // nominal gate-open to gate-open
-    private static final long POST_SHAKE_WAIT_MS = 100; // after verified IMU realignment
+    private static final long POST_SHAKE_WAIT_MS = 100; // after forward/backward jog ends
+    private static final double POST_SHAKE_JOG_IN = 0.0;
+    private static final double POST_SHAKE_JOG_POWER = 0.65;
+    private static final int POST_SHAKE_JOG_TOLERANCE_TICKS = 5;
+    private static final long POST_SHAKE_JOG_LEG_TIMEOUT_MS = 600;
 
     // ---------- Automatic last-ball shake (yaw, not strafe) ----------
     private static final double SHAKE_ANGLE_DEG = 4.0;
@@ -87,8 +94,11 @@ public class AutoNewShooter extends LinearOpMode {
     private static final long GATE_CLOSE_MS = 250;
     private static final double GATE_CLOSED = 0.189;
 
-    // AUTO period is 30s. Stop all powered activity with safety margin.
-    private static final double AUTO_LIMIT_SEC = 29.5;
+    // Global autonomous deadline. Local safety limits still protect each mechanism.
+    private static final double AUTO_LIMIT_SEC = 30.0;
+    private static final String LOG_TAG = "HELIX_AUTO";
+    private int stepWarnings;
+    private String lastWarning = "NONE";
 
     private DcMotor frontLeft, frontRight, backLeft, backRight;
     private DcMotorEx shooter;
@@ -150,8 +160,8 @@ public class AutoNewShooter extends LinearOpMode {
             telemetry.addLine("DPAD DOWN/UP: shooter RPM -10/+10");
             telemetry.addData("Predictive V2", v2.status());
             telemetry.addData("Shots 1-3", "%d ms apart nominal; passive self-feed", FAST_SHOT_INTERVAL_MS);
-            telemetry.addData("Shot 4", "shake + %d ms delay", POST_SHAKE_WAIT_MS);
-            if (!modelLoaded) telemetry.addLine("STOP: calibrate and save V2 model in TeleOp first");
+            telemetry.addData("Shot 4", "shake + 1in forward/back + %d ms delay", POST_SHAKE_WAIT_MS);
+            if (!modelLoaded) telemetry.addLine("WARNING: no verified V2 model; shooting skipped, drive continues");
             telemetry.addData("IMU for last shot", imuInitialized ? "INITIALIZED" : "NOT AVAILABLE");
             telemetry.addLine("Chassis path: backward, shoot, right, backward, right");
             telemetry.addLine("Check motor encoder connections before START");
@@ -167,73 +177,79 @@ public class AutoNewShooter extends LinearOpMode {
         java.util.Arrays.fill(shotStartRPM, Double.NaN);
         java.util.Arrays.fill(shotMinRPM, Double.NaN);
         shakeCompleteMs = Double.NaN;
-        String outcome = "COMPLETED";
+        stepWarnings = 0;
+        lastWarning = "NONE";
+        String outcome = "UNEXPECTED EXIT";
         try {
-            if (!modelLoaded) { outcome = "ABORT: NO VERIFIED V2 MODEL"; return; }
-            if (!imuInitialized) { outcome = "ABORT: IMU NOT CONFIGURED"; return; }
+            autoLog("START | initial=" + firstForwardIn + " | remaining=" + remainingForward()
+                    + " | targetRPM=" + targetRPM + " | model=" + modelLoaded + " | imu=" + imuInitialized);
             // Keep flywheel and intake OFF, gate closed during first drive.
             shooter.setPower(0);
             ballPusher.setPower(0);
             v2.commandGate(false);
-            if (!move(firstForwardIn, 0, FIRST_DRIVE_POWER, "Backward to shoot (shooter OFF)")) {
-                outcome = "ABORT: first drive";
-                return;
-            }
+            runDriveStep(firstForwardIn, 0, FIRST_DRIVE_POWER, "Backward to shoot (shooter OFF)");
 
-            if (!canRun()) { outcome = "ABORT: stopped before shooter start"; return; }
-            // Drivetrain has stopped and all four encoder targets were reached.
-            startShooter();
-            // Wait for the original RPM readiness check only for the first shot.
-            boolean firstReady = waitForRPM(MAX_RPM_WAIT_SEC, 1);
-            if (!canRun() || shooterFault) {
-                outcome = "ABORT: first shot unavailable";
-                return;
-            }
-            // The fast interval includes gate travel and passive ball loading.
-            for (int shot = 1; shot <= 3; shot++) {
-                if (!shootFastBall(shot, shot == 1 && firstReady)) {
-                    outcome = "ABORT: fast shot " + shot;
-                    return;
+            if (canRun() && modelLoaded) {
+                startShooter();
+                boolean firstReady = waitForRPM(MAX_RPM_WAIT_SEC, 1);
+                for (int shot = 1; shot <= 3 && canRun(); shot++) {
+                    if (!shootFastBall(shot, shot == 1 && firstReady)) {
+                        warnStep("SHOT " + shot + " incomplete or skipped: " + shooterState());
+                    } else autoLog("SHOT " + shot + " gate cycle completed");
                 }
+
+                // Ball 4 self-feeds. Shake is best-effort, not a routine-wide abort.
+                if (canRun() && !shooterFault) {
+                    autoMotion = true;
+                    boolean aligned;
+                    try { aligned = shakeLastBall(); }
+                    finally { autoMotion = false; }
+                    // Always use a finite timestamp, including a failed shake.
+                    if (!aligned) {
+                        shakeCompleteMs = matchTimer.milliseconds();
+                        warnStep("SHAKE: " + shakeStatus + " | continuing without verified alignment");
+                    } else autoLog("SHAKE: " + shakeStatus);
+                    if (canRun()) postShakeJog();
+                    // Start the original wait only after the jog is complete.
+                    double jogCompleteMs = matchTimer.milliseconds();
+                    if (pauseUntilMatchMs(jogCompleteMs + POST_SHAKE_WAIT_MS) && canRun()) {
+                        if (!shootBall(4)) warnStep("SHOT 4 incomplete or skipped: " + shooterState());
+                        else autoLog("SHOT 4 gate cycle completed");
+                    }
+                } else if (canRun()) {
+                    warnStep("SHAKE / SHOT 4 skipped: " + shooterState());
+                }
+            } else if (canRun()) {
+                warnStep("SHOOTING skipped: NO VERIFIED V2 MODEL");
             }
 
-            // Ball 4 self-feeds. No powered feed and no extra one-second delay.
-            autoMotion = true;
-            boolean aligned;
-            try { aligned = shakeLastBall(); }
-            finally { autoMotion = false; }
-            if (!aligned) {
-                outcome = "ABORT: " + shakeStatus;
-                return; // Do not fire or follow path with unverified heading.
-            }
-            // Fixed delay after successful heading restore. NO second RPM wait.
-            if (!pauseUntilMatchMs(shakeCompleteMs + POST_SHAKE_WAIT_MS) || !shootBall(4)) {
-                outcome = "ABORT: fourth shot unavailable";
-                return;
-            }
-
-            // Stop shooter before the original repositioning portion.
+            // Shooter faults never prevent independent drivetrain steps.
             stopShooter();
-            if (!canRun()) {
-                outcome = "AUTO TIME LIMIT";
-                return;
-            }
+            v2.commandGate(false);
+            runDriveStep(0, -LEFT_FIRST_IN, REPOSITION_POWER, "Right 26 (reversed chassis)");
+            runDriveStep(remainingForward(), 0, REPOSITION_POWER, "Backward remaining");
+            runDriveStep(0, -LEFT_LAST_IN, REPOSITION_POWER, "Right 25 (reversed chassis)");
 
-            if (!move(0, -LEFT_FIRST_IN, REPOSITION_POWER, "Right 26 (reversed chassis)")) {
-                outcome = "ABORT: right 26";
-                return;
+            // Once the path is done, do not repeat it or keep motors running.
+            stopAllMotors();
+            autoLog("PATH FINISHED | warnings=" + stepWarnings + " | gates=" + gateCycles);
+            while (canRun()) {
+                telemetry.addData("Status", "Path finished - waiting for 30s");
+                telemetry.addData("Gate cycles", "%d / %d", gateCycles, SHOTS);
+                telemetry.addData("Warnings", stepWarnings);
+                telemetry.addData("Last warning", lastWarning);
+                telemetry.addData("Elapsed", "%.1f / %.1f sec", matchTimer.seconds(), AUTO_LIMIT_SEC);
+                telemetry.update();
+                sleep(50);
             }
-            if (!move(remainingForward(), 0, REPOSITION_POWER, "Backward remaining")) {
-                outcome = "ABORT: remaining drive";
-                return;
-            }
-            if (!move(0, -LEFT_LAST_IN, REPOSITION_POWER, "Right 25 (reversed chassis)")) {
-                outcome = "ABORT: right 25";
-                return;
-            }
+            outcome = isStopRequested() ? "STOP REQUESTED" : "30 SECOND LIMIT";
         } finally {
             stopAllMotors();
+            autoLog("END | " + outcome + " | warnings=" + stepWarnings + " | gates=" + gateCycles
+                    + " | shake=" + shakeStatus + " | shooterFault=" + v2.faultText());
             telemetry.addData("Result", outcome);
+            telemetry.addData("Warnings", stepWarnings);
+            telemetry.addData("Last warning", lastWarning);
             telemetry.addData("Gate cycles", "%d / %d", gateCycles, SHOTS);
             telemetry.addData("Last-ball shake", shakeStatus);
             telemetry.addData("Predictive V2", v2.status());
@@ -253,14 +269,37 @@ public class AutoNewShooter extends LinearOpMode {
         }
     }
 
+    private void autoLog(String message) {
+        RobotLog.ii(LOG_TAG, String.format(java.util.Locale.US, "%.3fs | %s", matchTimer.seconds(), message));
+    }
+
+    private void warnStep(String message) {
+        stepWarnings++;
+        lastWarning = message;
+        RobotLog.ww(LOG_TAG, String.format(java.util.Locale.US, "%.3fs | %s", matchTimer.seconds(), message));
+        telemetry.addData("Warning", message);
+        telemetry.update();
+    }
+
+    private String shooterState() {
+        return shooterFault ? v2.faultText() : !canRun() ? "STOP / TIME LIMIT" : "GATE INHIBITED (e.g. overspeed)";
+    }
+
+    private void runDriveStep(double forward, double strafe, double speed, String label) {
+        if (!canRun()) return;
+        autoLog("DRIVE START: " + label);
+        if (!move(forward, strafe, speed, label)) warnStep("DRIVE incomplete: " + label);
+        else autoLog("DRIVE FINISHED: " + label);
+    }
+
     /** Three timed gate pulses; balls self-feed while gate is closed. */
     private boolean shootFastBall(int shot, boolean rpmReady) {
-        if (!canRun() || shooterFault || shot != gateCycles + 1) return false;
+        if (!canRun() || shooterFault) return false;
         if (shot == 1) {
             telemetry.addData("First shot RPM", rpmReady ? "READY" : "3s TIMEOUT - SHOOT ANYWAY");
             telemetry.update();
         }
-        if (!openShot(shot)) return false;
+        if (!waitForGateAvailable() || !openShot(shot)) return false;
         try {
             if (!pauseAndControlShooter(GATE_OPEN_MS)) return false;
             v2.commandGate(false);
@@ -273,12 +312,24 @@ public class AutoNewShooter extends LinearOpMode {
                 return false;
             return canRun() && !shooterFault;
         } finally {
+            if (v2.gatePushing) v2.commandGate(false); // close if a fault interrupts the pulse
             trackingShot = -1;
         }
     }
 
+    // A temporary overspeed coast may clear; do not permanently lose a shot
+    // due to a single sample. Hard faults remain latched and are not overridden.
+    private boolean waitForGateAvailable() {
+        ElapsedTime wait = new ElapsedTime();
+        while (canRun() && !shooterFault && !v2.canFire() && wait.milliseconds() < 300) {
+            updateShooter();
+            sleep(5);
+        }
+        return canRun() && !shooterFault && v2.canFire();
+    }
+
     private boolean openShot(int shot) {
-        if (!canRun() || shooterFault || !v2.canFire() || shot != gateCycles + 1) return false;
+        if (!canRun() || shooterFault || !v2.canFire()) return false;
         int i = shot - 1;
         shotStartRPM[i] = v2.fastRPM();
         shotMinRPM[i] = shotStartRPM[i];
@@ -470,6 +521,62 @@ public class AutoNewShooter extends LinearOpMode {
         modelLoaded = v2.load();
     }
 
+    /** Brief chassis-forward motion followed immediately by a return to the starting counts. */
+    private void postShakeJog() {
+        if (!canRun()) return;
+        DcMotor[] motors = driveMotors();
+        int[] origin = new int[4];
+        int[] forwardTargets = new int[4];
+        // The reversed drive convention uses negative ticks for chassis-forward.
+        int ticks = (int)Math.round(POST_SHAKE_JOG_IN * DRIVE_TICKS_PER_INCH);
+        for (int i = 0; i < 4; i++) {
+            origin[i] = motors[i].getCurrentPosition();
+            forwardTargets[i] = origin[i] - ticks;
+        }
+        autoMotion = true;
+        try {
+            autoLog("JOG START: forward " + POST_SHAKE_JOG_IN + " inch");
+            boolean forwardDone = jogToTargets(motors, forwardTargets);
+            // Return to the original counts even if the first leg was incomplete.
+            // No deliberate pause between legs; no change to the field path.
+            if (canRun()) {
+                autoLog("JOG START: backward to original position");
+                boolean returnDone = jogToTargets(motors, origin);
+                if (!forwardDone) warnStep("JOG forward incomplete");
+                if (!returnDone) warnStep("JOG backward incomplete");
+                else autoLog("JOG FINISHED: original encoder position restored");
+            } else if (!forwardDone) warnStep("JOG forward incomplete");
+        } finally {
+            stopDrive();
+            autoMotion = false;
+            for (DcMotor motor : motors) motor.setMode(DcMotor.RunMode.RUN_USING_ENCODER);
+        }
+    }
+
+    private boolean jogToTargets(DcMotor[] motors, int[] targets) {
+        if (!canRun()) return false;
+        try {
+            for (int i = 0; i < 4; i++) {
+                motors[i].setTargetPosition(targets[i]);
+                motors[i].setMode(DcMotor.RunMode.RUN_TO_POSITION);
+            }
+            for (DcMotor motor : motors) motor.setPower(POST_SHAKE_JOG_POWER);
+            ElapsedTime timer = new ElapsedTime();
+            while (canRun() && timer.milliseconds() < POST_SHAKE_JOG_LEG_TIMEOUT_MS) {
+                updateShooter();
+                int maxError = 0;
+                for (int i = 0; i < 4; i++) {
+                    maxError = Math.max(maxError, Math.abs(targets[i] - motors[i].getCurrentPosition()));
+                }
+                if (maxError <= POST_SHAKE_JOG_TOLERANCE_TICKS) return true;
+                sleep(5);
+            }
+            return false;
+        } finally {
+            stopDrive();
+        }
+    }
+
     private double remainingForward() {
         return baseDistanceIn + (DISTANCE_REFERENCE_IN - firstForwardIn);
     }
@@ -506,8 +613,9 @@ public class AutoNewShooter extends LinearOpMode {
         double timeout = Math.max(2.0, distance / (10.0 * Math.max(0.10, speed)) + 2.0);
         boolean encoderMoved = largestDelta <= POSITION_TOLERANCE_TICKS;
         boolean arrived = false;
+        String driveReason = "TIMEOUT / STOP";
         ElapsedTime driveTelemetryTimer = new ElapsedTime();
-        while (canRun() && !shooterFault && moveTimer.seconds() < timeout) {
+        while (canRun() && moveTimer.seconds() < timeout) {
             updateShooter();
             int maxError = 0;
             int minTravel = Integer.MAX_VALUE;
@@ -521,7 +629,10 @@ public class AutoNewShooter extends LinearOpMode {
                 arrived = true;
                 break;
             }
-            if (moveTimer.seconds() > 0.7 && !encoderMoved) break;
+            if (moveTimer.seconds() > 0.7 && !encoderMoved) {
+                driveReason = "ENCODER NO MOVEMENT (at least one wheel)";
+                break;
+            }
             if (driveTelemetryTimer.milliseconds() >= 150) {
                 telemetry.addData("Step", label);
                 telemetry.addData("Drive error", "%d ticks", maxError);
@@ -536,7 +647,17 @@ public class AutoNewShooter extends LinearOpMode {
         stopDrive();
         autoMotion = false;
         for (DcMotor motor : motors) motor.setMode(DcMotor.RunMode.RUN_USING_ENCODER);
-        return arrived && !shooterFault;
+        if (!arrived) {
+            StringBuilder details = new StringBuilder(driveReason);
+            String[] names = {"FL", "BL", "FR", "BR"};
+            for (int i = 0; i < 4; i++) {
+                int now = motors[i].getCurrentPosition();
+                details.append(" | ").append(names[i]).append(" travel=").append(now - starts[i])
+                        .append(" targetDelta=").append(deltas[i]).append(" error=").append(targets[i] - now);
+            }
+            autoLog("DRIVE DIAGNOSTIC: " + label + " | " + details);
+        }
+        return arrived;
     }
 
     private void startShooter() {
@@ -551,6 +672,10 @@ public class AutoNewShooter extends LinearOpMode {
         actualRPM = v2.rawRPM();
         shooterPower = v2.power();
         shooterFault = v2.fault();
+        if (shooterFault) {
+            warnStep("SHOOTER PROTECTION: " + v2.faultText() + " | drive will continue");
+            v2.commandGate(false);
+        }
         if (trackingShot >= 0) {
             double rpm = v2.fastRPM();
             if (Double.isFinite(rpm)) {
@@ -582,13 +707,16 @@ public class AutoNewShooter extends LinearOpMode {
     }
 
     private boolean shootBall(int shot) {
-        if (gateCycles != 3 || shot != 4 || !openShot(shot)) return false;
-        if (!pauseAndControlShooter(GATE_OPEN_MS)) return false;
-        v2.commandGate(false);
-        gateCycles++;
-        boolean finished = pauseAndControlShooter(GATE_CLOSE_MS);
-        trackingShot = -1;
-        return finished;
+        if (shot != 4 || !waitForGateAvailable() || !openShot(shot)) return false;
+        try {
+            if (!pauseAndControlShooter(GATE_OPEN_MS)) return false;
+            v2.commandGate(false);
+            gateCycles++;
+            return pauseAndControlShooter(GATE_CLOSE_MS);
+        } finally {
+            if (v2.gatePushing) v2.commandGate(false);
+            trackingShot = -1;
+        }
     }
 
     private boolean pauseUntilMatchMs(double deadline) {
