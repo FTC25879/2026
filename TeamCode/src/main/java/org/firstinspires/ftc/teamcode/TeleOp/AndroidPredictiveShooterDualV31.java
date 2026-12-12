@@ -112,7 +112,7 @@ import java.util.Locale;
 
 // Change name to avoid overlapping with the onbotjava version of this code. -Gabe
 
-@TeleOp(name = "25879 R25 - Predictive Shooter Dual V31 ", group = "25879 Tuning")
+@TeleOp(name = "25879 R25 - DO NOT USE Predictive Shooter Dual V31 ", group = "25879 Tuning")
 public class AndroidPredictiveShooterDualV31 extends LinearOpMode {
     private DcMotor frontLeft, backLeft, frontRight, backRight;
     private DcMotorEx shooter;

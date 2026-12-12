@@ -42,7 +42,7 @@ public class AutoNewShooter extends LinearOpMode {
     // Original Auto Shooter distance reference (24 + 58 = 82 inches).
     // Keep the reference separate from the new 8-inch starting setting.
     private static final double DISTANCE_REFERENCE_IN = 24.0;
-    private double baseDistanceIn = 58.0;
+    private double baseDistanceIn = 60.0;
     private double firstForwardIn = DEFAULT_FIRST_FORWARD_IN;
     private double targetRPM = DEFAULT_SHOOTER_RPM;
     private boolean lastUp, lastDown, lastLeft, lastRight, lastA, lastB;
@@ -77,8 +77,8 @@ public class AutoNewShooter extends LinearOpMode {
     // ---------- Field path ----------
     private static final double FIRST_DRIVE_POWER = 0.55;
     private static final double REPOSITION_POWER = 0.60;
-    private static final double LEFT_FIRST_IN = 26.0;
-    private static final double LEFT_LAST_IN = 25.0;
+    private static final double LEFT_FIRST_IN = 28.0;
+    private static final double LEFT_LAST_IN = 26.0;
 
     // EXAMPLE: 20:1 REV HD Hex drive motor (560 output ticks/rev), 96mm wheels.
     // Verify motor gearing and actual wheel size; then calibrate on the floor.
