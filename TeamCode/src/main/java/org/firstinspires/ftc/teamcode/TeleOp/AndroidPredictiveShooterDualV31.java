@@ -109,8 +109,11 @@ import java.util.Locale;
  * Preserves original hardware names, motor directions, camera/IMU aiming and
  * 28 ticks/motor revolution (1:1). Test aiming with shooter OFF first.
  */
-@TeleOp(name = "25879 R25 - Predictive Shooter Dual V3 ", group = "25879 Tuning")
-public class AndroidPredictiveShooterDualV3 extends LinearOpMode {
+
+// Change name to avoid overlapping with the onbotjava version of this code. -Gabe
+
+@TeleOp(name = "25879 R25 - Android Predictive Shooter Dual V3 ", group = "25879 Tuning")
+public class AndroidPredictiveShooterDualV31 extends LinearOpMode {
     private DcMotor frontLeft, backLeft, frontRight, backRight;
     private DcMotorEx shooter;
     private DcMotor ballPusher;
