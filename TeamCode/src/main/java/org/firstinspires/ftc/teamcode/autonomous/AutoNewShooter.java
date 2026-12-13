@@ -42,17 +42,17 @@ public class AutoNewShooter extends LinearOpMode {
     // Original Auto Shooter distance reference (24 + 58 = 82 inches).
     // Keep the reference separate from the new 8-inch starting setting.
     private static final double DISTANCE_REFERENCE_IN = 24.0;
-    private double baseDistanceIn = 60.0;
+    private double baseDistanceIn = 67.0;
     private double firstForwardIn = DEFAULT_FIRST_FORWARD_IN;
     private double targetRPM = DEFAULT_SHOOTER_RPM;
     private boolean lastUp, lastDown, lastLeft, lastRight, lastA, lastB;
 
-    private static final long FAST_SHOT_INTERVAL_MS = 500; // nominal gate-open to gate-open
-    private static final long POST_SHAKE_WAIT_MS = 100; // after forward/backward jog ends
+    private static final long FAST_SHOT_INTERVAL_MS = 700; // nominal gate-open to gate-open
+    private static final long POST_SHAKE_WAIT_MS = 500; // after forward/backward jog ends
     private static final double POST_SHAKE_JOG_IN = 0.0;
     private static final double POST_SHAKE_JOG_POWER = 0.65;
     private static final int POST_SHAKE_JOG_TOLERANCE_TICKS = 5;
-    private static final long POST_SHAKE_JOG_LEG_TIMEOUT_MS = 600;
+    private static final long POST_SHAKE_JOG_LEG_TIMEOUT_MS = 800;
 
     // ---------- Automatic last-ball shake (yaw, not strafe) ----------
     private static final double SHAKE_ANGLE_DEG = 4.0;
@@ -578,7 +578,7 @@ public class AutoNewShooter extends LinearOpMode {
     }
 
     private double remainingForward() {
-        return baseDistanceIn + (DISTANCE_REFERENCE_IN - firstForwardIn);
+        return baseDistanceIn + (DISTANCE_REFERENCE_IN - firstForwardIn)+5;
     }
 
     private DcMotor[] driveMotors() {
