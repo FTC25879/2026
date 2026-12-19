@@ -112,7 +112,7 @@ import java.util.Locale;
 
 // Change name to avoid overlapping with the onbotjava version of this code. -Gabe
 
-@TeleOp(name = "25879 R25 - DO NOT USE Predictive Shooter Dual V31 ", group = "25879 Tuning")
+@TeleOp(name = "R25 - Predictive Shooter Dual V31 ", group = "25879 Tuning")
 public class AndroidPredictiveShooterDualV31 extends LinearOpMode {
     private DcMotor frontLeft, backLeft, frontRight, backRight;
     private DcMotorEx shooter;
@@ -202,10 +202,10 @@ public class AndroidPredictiveShooterDualV31 extends LinearOpMode {
     private static final double KF_QUIET_ACCEL_STD = 380.0; // RPM/s
     private static final double KF_SHOT_ACCEL_STD = 4500.0; // RPM/s
     // ===== INTAKE ANTI-JAM: EDIT THIS ONE RPM VALUE =====
-    private static final double INTAKE_REVERSE_SHOOTER_RPM = 200.0;
+    private static final double INTAKE_REVERSE_SHOOTER_RPM = 300.0;
     // Separate reverse-only controller; normal predictive settings are untouched.
-    private static final double INTAKE_REVERSE_MAX_V = 2.5;
-    private static final double INTAKE_REVERSE_MAX_DUTY = 0.25;
+    private static final double INTAKE_REVERSE_MAX_V = 4.5;
+    private static final double INTAKE_REVERSE_MAX_DUTY = 0.45;
     private static final long INTAKE_REVERSE_WINDOW_NS = 200_000_000L;
     private static final double INTAKE_REVERSE_STOP_RPM = 60.0;
     private static final long INTAKE_REVERSE_STOP_STABLE_NS = 100_000_000L;
@@ -3526,10 +3526,10 @@ public class AndroidPredictiveShooterDualV31 extends LinearOpMode {
             if (limited || gateBusy) { return 0; }
             double error = target - speed;
             // Bounded PI with anti-windup. Low-voltage, low-duty reverse only.
-            double base = 0.8 + 0.003 * error;
+            double base = 1.2 + 0.006 * error;
             double candidate = base + integralV;
             if ((candidate < maxV || error < 0) && (candidate > 0 || error > 0))
-                integralV = Range.clip(integralV + 0.006 * error * Math.min(clampedDt, 0.08), -1.0, maxV);
+                integralV = Range.clip(integralV + 0.012 * error * Math.min(clampedDt, 0.08), -1.0, maxV);
             return Range.clip(base + integralV, 0.0, maxV);
         }
     }
