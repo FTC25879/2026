@@ -100,8 +100,8 @@ public class AutoNewShooterExtended extends LinearOpMode {
     private static final long IMU_MAX_AGE_NS = 100_000_000L;
 
     // ---------- Field path ----------
-    private static final double FIRST_DRIVE_POWER = 0.55;
-    private static final double REPOSITION_POWER = 0.60;
+    private static final double FIRST_DRIVE_POWER = 0.80;
+    private static final double REPOSITION_POWER = 0.85;
     private static final double LEFT_FIRST_IN = 28.0;
     private static final double LEFT_LAST_IN = 26.0;
 
@@ -115,31 +115,37 @@ public class AutoNewShooterExtended extends LinearOpMode {
     private static final double RED_START_X_IN = 63.0, RED_START_Y_IN = 9.0;
     private static final double BLUE_START_X_IN = 81.0, BLUE_START_Y_IN = 135.0;
 
-    // Nearest Flower from shooting spot (same robot-local offset for RED & BLUE):
-    //   RED:  D1/E1 seam at (96, 0)   -> LEFT 33 in, FORWARD 8 in (intake side)
-    //   BLUE: B6/C6 seam at (48, 144) -> LEFT 33 in, FORWARD 8 in (intake side)
-    private static final double FLOWER_STRAFE_LEFT_IN = 33.0;
+    // Own-half Flower near Loading Zone (same robot-local offset for RED & BLUE):
+    //   BLUE: East wall F4/F5 at (144, 96) -> RIGHT 46 in, BACK 31 in, turn 90 CW, FWD 8 in
+    //   RED:  West wall A2/A3 at (0, 48)   -> RIGHT 46 in, BACK 31 in, turn 90 CW, FWD 8 in
+    private static final double FLOWER_STRAFE_RIGHT_IN = 46.0;
+    private static final double FLOWER_BACK_IN = 31.0;
     private static final double FLOWER_APPROACH_FORWARD_IN = 8.0;
-    private static final double FLOWER_DRIVE_POWER = 0.60;
+    private static final double FLOWER_DRIVE_POWER = 1.0;
     private static final double FLOWER_INTAKE_POWER = 1.0;
+    private static final double INTAKE_REVERSE_SHOOTER_RPM = 300.0;
+    private static final double INTAKE_REVERSE_MAX_DUTY = 0.45;
     private static final long FLOWER_LOWER_MS = 450;
-    private static final long FLOWER_INTAKE_MS = 1200;
+    private static final long FLOWER_INTAKE_MS = 2000;
     private static final long FLOWER_RAISE_MS = 350;
+    private boolean intakeReverseActive;
+    private int revLastPos;
+    private long revLastNs;
 
     // Opposite-side crossing underneath center Hive frame (49.46 in wide, 30.6 in tall clearance).
     // Robot at x=63 (Red) / x=81 (Blue) spans 54..72 (Red) / 72..90 (Blue), clearing foot bars by ~6.7 in.
-    private static final double UNDER_HIVE_DRIVE_POWER = 0.65;
-    private static final double TURN_180_MIN_POWER = 0.14;
-    private static final double TURN_180_MAX_POWER = 0.45;
-    private static final double TURN_180_KP = 0.012;
+    private static final double UNDER_HIVE_DRIVE_POWER = 0.85;
+    private static final double TURN_180_MIN_POWER = 0.20;
+    private static final double TURN_180_MAX_POWER = 0.80;
+    private static final double TURN_180_KP = 0.022;
     private static final double TURN_180_KD = 0.002;
-    private static final double TURN_180_TOLERANCE_DEG = 2.0;
+    private static final double TURN_180_TOLERANCE_DEG = 2.5;
     private static final long TURN_180_STABLE_MS = 60;
     private static final long TURN_180_TIMEOUT_MS = 2200;
 
     // Time budgets so the robot always attempts to Park before the 30.0 s limit.
     private static final double PARK_RESERVE_SAME_SIDE_SEC = 5.5;
-    private static final double PARK_RESERVE_OPPOSITE_SIDE_SEC = 3.5;
+    private static final double PARK_RESERVE_OPPOSITE_SIDE_SEC = 2.8;
     private static final double MIN_TIME_FOR_FLOWER_SEC = 10.0;
     private static final double MIN_TIME_FOR_UNDER_HIVE_SEC = 8.5;
 
@@ -154,7 +160,7 @@ public class AutoNewShooterExtended extends LinearOpMode {
     private enum AllianceFilter { ANY, RED, BLUE }
     private AllianceFilter allianceFilter = AllianceFilter.ANY;
     private boolean lastX;
-    private static final long APRILTAG_CHECK_MS = 1000;
+    private static final long APRILTAG_CHECK_MS = 300;
     private VisionPortal visionPortal;
     private AprilTagProcessor aprilTags;
     private String cameraStatus = "OFF";
@@ -249,8 +255,8 @@ public class AutoNewShooterExtended extends LinearOpMode {
             telemetry.addData("1. Backward to shoot (shooter OFF)", "%.0f inches", firstForwardIn);
             telemetry.addData("2. Backward after shooting", "%.0f inches", remainingForward());
             telemetry.addData("Base distance", "%.0f inches", baseDistanceIn);
-            telemetry.addData("Nearest Flower", "LEFT %.0f in, FWD %.0f in",
-                    FLOWER_STRAFE_LEFT_IN, FLOWER_APPROACH_FORWARD_IN);
+            telemetry.addData("Own-side Flower", "RIGHT %.0f in, BACK %.0f in, 90° CW, FWD %.0f in",
+                    FLOWER_STRAFE_RIGHT_IN, FLOWER_BACK_IN, FLOWER_APPROACH_FORWARD_IN);
             telemetry.addData("Under-Hive cross", "%.0f in", underHiveCrossIn());
             telemetry.addData("AprilTag filter (X)", allianceFilter);
             telemetry.addData("Camera", cameraStatus);
@@ -286,82 +292,46 @@ public class AutoNewShooterExtended extends LinearOpMode {
                     + " | targetRPM=" + targetRPM + " | model=" + modelLoaded
                     + " | imu=" + imuInitialized + " | cam=" + cameraStatus
                     + " | flowers=" + flowerStatus + " | filter=" + allianceFilter);
-            // Keep flywheel and intake OFF, gate closed, flowers UP during first drive.
-            shooter.setPower(0);
+            // Start launcher wheel immediately on START so it spins up during the first drive.
             ballPusher.setPower(0);
             v2.commandGate(false);
             setFlowersDown(false);
-            runDriveStep(firstForwardIn, 0, FIRST_DRIVE_POWER, "Backward to shoot (shooter OFF)");
+            if (modelLoaded) {
+                startShooter();
+            } else {
+                shooter.setPower(0);
+            }
+            runDriveStep(firstForwardIn, 0, FIRST_DRIVE_POWER, "Backward to shoot (shooter spinning up)");
 
             if (canRun() && modelLoaded) {
-                startShooter();
                 boolean firstReady = waitForRPM(MAX_RPM_WAIT_SEC, 1);
-                for (int shot = 1; shot <= 3 && canRun(); shot++) {
+                for (int shot = 1; shot <= SHOTS && canRun(); shot++) {
                     if (!shootFastBall(shot, shot == 1 && firstReady)) {
                         warnStep("SHOT " + shot + " incomplete or skipped: " + shooterState());
                     } else autoLog("SHOT " + shot + " gate cycle completed");
-                }
-
-                // Ball 4 self-feeds. Shake is best-effort, not a routine-wide abort.
-                if (canRun() && !shooterFault) {
-                    autoMotion = true;
-                    boolean aligned;
-                    try { aligned = shakeLastBall(); }
-                    finally { autoMotion = false; }
-                    // Always use a finite timestamp, including a failed shake.
-                    if (!aligned) {
-                        shakeCompleteMs = matchTimer.milliseconds();
-                        warnStep("SHAKE: " + shakeStatus + " | continuing without verified alignment");
-                    } else autoLog("SHAKE: " + shakeStatus);
-                    if (canRun()) postShakeJog();
-                    // Start the original wait only after the jog is complete.
-                    double jogCompleteMs = matchTimer.milliseconds();
-                    if (pauseUntilMatchMs(jogCompleteMs + POST_SHAKE_WAIT_MS) && canRun()) {
-                        if (!shootBall(4)) warnStep("SHOT 4 incomplete or skipped: " + shooterState());
-                        else autoLog("SHOT 4 gate cycle completed");
-                    }
-                } else if (canRun()) {
-                    warnStep("SHAKE / SHOT 4 skipped: " + shooterState());
                 }
             } else if (canRun()) {
                 warnStep("SHOOTING skipped: NO VERIFIED V2 MODEL");
             }
 
-            // Extended sequence: visit nearest Flower, return to shooting spot, check AprilTag.
+            // Turn launcher wheel OFF after first 4 shots before driving to the Flower.
+            stopShooter();
+
+            // Extended sequence: visit own-half Flower, then drive directly to opposite shooting spot.
             boolean parkedFromOppositeSide = false;
             if (canRun() && (AUTO_LIMIT_SEC - matchTimer.seconds()) >= MIN_TIME_FOR_FLOWER_SEC) {
-                visitNearestFlowerAndReturn();
-
-                if (canRun()) {
-                    boolean tagFound = checkAprilTagVisible(APRILTAG_CHECK_MS);
-                    if (tagFound) {
-                        branchTaken = "APRILTAG FOUND -> SAME SIDE SHOOT";
-                        autoLog(branchTaken + " | " + aprilTagCheckStatus);
-                        if (modelLoaded && !shooterFault && canRun()) {
-                            shootSecondVolley("SAME-SIDE VOLLEY", PARK_RESERVE_SAME_SIDE_SEC);
-                        }
-                    } else {
-                        double timeLeft = AUTO_LIMIT_SEC - matchTimer.seconds();
-                        if (timeLeft >= MIN_TIME_FOR_UNDER_HIVE_SEC) {
-                            branchTaken = "NO APRILTAG -> UNDER HIVE OPPOSITE SIDE";
-                            autoLog(branchTaken + " | " + aprilTagCheckStatus);
-                            double crossIn = underHiveCrossIn();
-                            runDriveStep(crossIn, 0, UNDER_HIVE_DRIVE_POWER,
-                                    String.format(Locale.US, "Under Hive %.0f in to opposite side", crossIn));
-                            if (canRun()) {
-                                boolean turned = turnByDegrees(180.0);
-                                if (!turned) warnStep("TURN 180 incomplete; continuing");
-                                else autoLog("TURN 180 complete");
-                                if (turned && modelLoaded && !shooterFault && canRun()) {
-                                    shootSecondVolley("OPPOSITE-SIDE VOLLEY", PARK_RESERVE_OPPOSITE_SIDE_SEC);
-                                }
-                                parkedFromOppositeSide = true;
-                            }
-                        } else {
-                            branchTaken = "NO APRILTAG -> SKIP CROSS (LOW TIME)";
-                            warnStep(branchTaken + " | timeLeft=" + String.format(Locale.US, "%.1fs", timeLeft));
-                        }
+                boolean reachedOpposite = visitFlowerAndGoOpposite();
+                if (reachedOpposite && canRun()) {
+                    branchTaken = "DIRECT FLOWER -> OPPOSITE SIDE SHOOT";
+                    autoLog(branchTaken);
+                    if (modelLoaded && !shooterFault && canRun()) {
+                        startShooter();
+                        shootSecondVolley("OPPOSITE-SIDE VOLLEY", PARK_RESERVE_OPPOSITE_SIDE_SEC);
                     }
+                    parkedFromOppositeSide = true;
+                } else if (canRun()) {
+                    branchTaken = "FLOWER TURN FAILED -> NORMAL PARK";
+                    warnStep(branchTaken);
                 }
             } else if (canRun()) {
                 branchTaken = "SKIPPED FLOWER (LOW TIME)";
@@ -374,7 +344,7 @@ public class AutoNewShooterExtended extends LinearOpMode {
             setFlowersDown(false);
             v2.commandGate(false);
             if (parkedFromOppositeSide) {
-                // After 180 deg turn at opposite shooting spot:
+                // At opposite shooting spot (shooter already facing Hive):
                 //   LEFT (54 in) clears to Red x=9 / Blue x=135, BACKWARD (22 in) enters A5 / F2 Loading Zone.
                 runDriveStep(0, LEFT_FIRST_IN + LEFT_LAST_IN, REPOSITION_POWER,
                         "Park opposite: LEFT to Loading Zone column");
@@ -398,6 +368,7 @@ public class AutoNewShooterExtended extends LinearOpMode {
                 telemetry.addData("Gate cycles", gateCycles);
                 telemetry.addData("Warnings", stepWarnings);
                 telemetry.addData("Last warning", lastWarning);
+                telemetry.addData("Shooter fault", v2.faultText());
                 telemetry.addData("Elapsed", "%.1f / %.1f sec", matchTimer.seconds(), AUTO_LIMIT_SEC);
                 telemetry.update();
                 sleep(50);
@@ -425,7 +396,10 @@ public class AutoNewShooterExtended extends LinearOpMode {
             }
             if (Double.isFinite(shotOpenMs[1])) telemetry.addData("1->2", "%.0f ms", shotOpenMs[1] - shotOpenMs[0]);
             if (Double.isFinite(shotOpenMs[2])) telemetry.addData("2->3", "%.0f ms", shotOpenMs[2] - shotOpenMs[1]);
-            if (Double.isFinite(shotOpenMs[3])) telemetry.addData("Shake->4", "%.0f ms", shotOpenMs[3] - shakeCompleteMs);
+            if (Double.isFinite(shotOpenMs[3]) && Double.isFinite(shakeCompleteMs))
+                telemetry.addData("Shake->4", "%.0f ms", shotOpenMs[3] - shakeCompleteMs);
+            else if (Double.isFinite(shotOpenMs[3]) && Double.isFinite(shotOpenMs[2]))
+                telemetry.addData("3->4", "%.0f ms", shotOpenMs[3] - shotOpenMs[2]);
             telemetry.addLine("Gate cycles and RPM dips do NOT confirm balls exited.");
             telemetry.addData("Elapsed", "%.1f sec", matchTimer.seconds());
             telemetry.update();
@@ -469,9 +443,8 @@ public class AutoNewShooterExtended extends LinearOpMode {
             gateCycles++;
             // Allow the gate to close fully. No intake power is required.
             if (!pauseAndControlShooter(GATE_CLOSE_MS)) return false;
-            // Only shots 1 and 2 need to wait for the next 500 ms opening.
-            // Shot 3 immediately proceeds to shake after the normal gate reset.
-            if (shot < 3 && !pauseUntilMatchMs(shotOpenMs[shot - 1] + FAST_SHOT_INTERVAL_MS))
+            // Wait for the next FAST_SHOT_INTERVAL_MS opening between shots 1->2, 2->3, and 3->4.
+            if (shot < SHOTS && !pauseUntilMatchMs(shotOpenMs[shot - 1] + FAST_SHOT_INTERVAL_MS))
                 return false;
             return canRun() && !shooterFault;
         } finally {
@@ -849,32 +822,67 @@ public class AutoNewShooterExtended extends LinearOpMode {
     }
 
     /**
-     * Drives from primary shooting spot to the nearest Flower (same robot-local move for RED & BLUE),
-     * lowers the flower adapter in front of the intake, pulls Pollen, raises it, and returns.
+     * Drives from primary shooting spot diagonally to the own-half Flower near the Loading Zone
+     * (BLUE: East wall F4/F5 at (144, 96); RED: West wall A2/A3 at (0, 48)),
+     * turns 90° CW to face it, collects Pollen, turns another 90° CW (shooter now faces Hive),
+     * and drives directly to the opposite shooting spot (skipping the return and AprilTag stop).
+     * Returns true if the robot reached the opposite shooting spot with shooter aimed at the Hive.
      */
-    private void visitNearestFlowerAndReturn() {
-        autoLog("FLOWER TRIP START: LEFT " + FLOWER_STRAFE_LEFT_IN + " in, FWD " + FLOWER_APPROACH_FORWARD_IN + " in");
-        runDriveStep(0, FLOWER_STRAFE_LEFT_IN, FLOWER_DRIVE_POWER, "Strafe LEFT to nearest Flower");
-        if (!canRun()) return;
+    private boolean visitFlowerAndGoOpposite() {
+        double oppositeRunIn = Math.max(0.0, underHiveCrossIn() - FLOWER_BACK_IN);
+        autoLog("FLOWER TRIP START (DIRECT->OPPOSITE): DIAG (" + FLOWER_BACK_IN + ", -" + FLOWER_STRAFE_RIGHT_IN
+                + "), TURN -90, FWD " + FLOWER_APPROACH_FORWARD_IN + ", TURN -90, FWD " + oppositeRunIn
+                + ", RIGHT " + FLOWER_STRAFE_RIGHT_IN);
+        // Single proportional diagonal move: clears Hive corner (96.7, 91.5) by ~9.8 in on a straight line.
+        runDriveStep(FLOWER_BACK_IN, -FLOWER_STRAFE_RIGHT_IN, FLOWER_DRIVE_POWER, "Diagonal to own-side Flower");
+        if (!canRun()) return false;
+
+        // Turn 90 deg RIGHT (CW) so intake/flower adapter faces the wall Flower.
+        if (!turnByDegrees(-90.0)) {
+            warnStep("FLOWER TURN -90 incomplete; skipping intake & direct route");
+            return false;
+        }
+        if (!canRun()) return false;
+
+        // Start intake + reverse shooter wheel (-300 RPM) BEFORE dropping the flower arms.
+        ballPusher.setPower(FLOWER_INTAKE_POWER);
+        startShooterReverseIntake();
 
         // Lower adapter on intake side before pushing up to the Flower bottom opening.
         setFlowersDown(true);
-        pauseAndControlShooter(FLOWER_LOWER_MS);
+        pauseForFlower(FLOWER_LOWER_MS);
 
-        // Intake ON while driving forward (intake side) to the Flower opening.
-        ballPusher.setPower(FLOWER_INTAKE_POWER);
         runDriveStep(-FLOWER_APPROACH_FORWARD_IN, 0, FLOWER_DRIVE_POWER, "Approach Flower (intake ON)");
-        pauseAndControlShooter(FLOWER_INTAKE_MS);
+        autoLog("FLOWER INTAKE WAIT START (" + FLOWER_INTAKE_MS + " ms, rev=-" + INTAKE_REVERSE_SHOOTER_RPM + " RPM)");
+        pauseForFlower(FLOWER_INTAKE_MS);
+        autoLog("FLOWER INTAKE WAIT DONE");
 
-        // Back away while keeping intake briefly active, then raise adapter and stop intake.
+        // Back away, then stop intake, stop reverse shooter, and raise adapter.
         runDriveStep(FLOWER_APPROACH_FORWARD_IN, 0, FLOWER_DRIVE_POWER, "Back away from Flower");
         ballPusher.setPower(0);
+        stopShooterReverseIntake();
         setFlowersDown(false);
-        pauseAndControlShooter(FLOWER_RAISE_MS);
+        if (FLOWER_RAISE_MS > 0) pauseForFlower(FLOWER_RAISE_MS);
+        if (!canRun()) return false;
 
-        // Return to the exact original shooting spot for the AprilTag check.
-        runDriveStep(0, -FLOWER_STRAFE_LEFT_IN, FLOWER_DRIVE_POWER, "Return RIGHT to shooting spot");
-        autoLog("FLOWER TRIP FINISHED");
+        // Turn another 90 deg RIGHT (CW): BLUE faces South, RED faces North (shooter aimed straight at Hive).
+        if (!turnByDegrees(-90.0)) {
+            warnStep("DIRECT ROUTE TURN -90 incomplete; skipping opposite drive");
+            return false;
+        }
+        if (!canRun()) return false;
+
+        // Keep shooter OFF while driving to the opposite shooting spot (starts only after arrival).
+
+        // Drive straight along the open side lane (21.3 in clear of Hive, 8 in clear of wall) to opposite shoot row.
+        runDriveStep(-oppositeRunIn, 0, UNDER_HIVE_DRIVE_POWER,
+                String.format(Locale.US, "Direct FWD %.0f in to opposite row", oppositeRunIn));
+        if (!canRun()) return false;
+
+        // Strafe RIGHT into the opposite shooting spot (26.5 in clear of Hive, 8 in clear of wall).
+        runDriveStep(0, -FLOWER_STRAFE_RIGHT_IN, FLOWER_DRIVE_POWER, "RIGHT to opposite shooting spot");
+        autoLog("FLOWER -> OPPOSITE SHOOT FINISHED");
+        return canRun();
     }
 
     /** In-place IMU turn by deltaDeg (+ = LEFT / CCW, - = RIGHT / CW) using proven SHAKE_TURN_SIGN. */
@@ -1049,8 +1057,8 @@ public class AutoNewShooterExtended extends LinearOpMode {
     private boolean move(double forwardIn, double strafeRightIn,
                          double speed, String label) {
         if (!canRun()) return false;
-        int fTicks = (int)Math.round(forwardIn * DRIVE_TICKS_PER_INCH); // Reversed forward direction
-        int sTicks = (int)Math.round(strafeRightIn * DRIVE_TICKS_PER_INCH * STRAFE_MULTIPLIER); // Reversed strafe direction
+        int fTicks = -(int)Math.round(forwardIn * DRIVE_TICKS_PER_INCH); // Inverted so +forwardIn moves backward
+        int sTicks = -(int)Math.round(strafeRightIn * DRIVE_TICKS_PER_INCH * STRAFE_MULTIPLIER); // Inverted so +strafeRightIn moves left
         // Same mixer as TeleOp: FL=F+S; BL=F-S; FR=F-S; BR=F+S
         int[] deltas = {fTicks + sTicks, fTicks - sTicks,
                 fTicks - sTicks, fTicks + sTicks};
@@ -1064,7 +1072,14 @@ public class AutoNewShooterExtended extends LinearOpMode {
             largestDelta = Math.max(largestDelta, Math.abs(deltas[i]));
             motors[i].setTargetPosition(targets[i]);
             motors[i].setMode(DcMotor.RunMode.RUN_TO_POSITION);
-            motors[i].setPower(Math.abs(speed));
+        }
+        double baseSpeed = Math.abs(speed);
+        for (int i = 0; i < 4; i++) {
+            // Scale power proportionally to |delta| so diagonal moves stay straight and all wheels finish together.
+            double motorSpeed = largestDelta > 0
+                    ? baseSpeed * (Math.abs(deltas[i]) / (double) largestDelta)
+                    : baseSpeed;
+            motors[i].setPower(motorSpeed);
         }
 
         autoMotion = true;
@@ -1121,12 +1136,49 @@ public class AutoNewShooterExtended extends LinearOpMode {
     }
 
     private void startShooter() {
+        intakeReverseActive = false;
+        shooter.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.FLOAT);
         v2.start(targetRPM);
         shooterEnabled = true;
         shooterFault = false;
     }
 
+    private void startShooterReverseIntake() {
+        stopShooter();
+        shooter.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.BRAKE);
+        revLastPos = shooter.getCurrentPosition();
+        revLastNs = System.nanoTime();
+        intakeReverseActive = true;
+        shooter.setPower(-0.18);
+    }
+
+    private void updateShooterReverseIntake() {
+        long now = System.nanoTime();
+        double dt = (now - revLastNs) / 1e9;
+        if (dt < 0.020) return;
+        int pos = shooter.getCurrentPosition();
+        double signedRPM = ((pos - revLastPos) / dt) * 60.0 / 28.0;
+        revLastPos = pos;
+        revLastNs = now;
+        // Negative target = reverse at INTAKE_REVERSE_SHOOTER_RPM (300 RPM), gentle proportional control.
+        double error = (-INTAKE_REVERSE_SHOOTER_RPM) - signedRPM;
+        double cmd = Range.clip(-0.18 + 0.0008 * error, -INTAKE_REVERSE_MAX_DUTY, 0.0);
+        shooterPower = cmd;
+        actualRPM = Math.abs(signedRPM);
+        shooter.setPower(cmd);
+    }
+
+    private void stopShooterReverseIntake() {
+        intakeReverseActive = false;
+        shooterPower = 0;
+        shooter.setPower(0);
+    }
+
     private void updateShooter() {
+        if (intakeReverseActive) {
+            updateShooterReverseIntake();
+            return;
+        }
         if (!shooterEnabled || shooterFault) return;
         v2.step(autoMotion);
         actualRPM = v2.rawRPM();
@@ -1197,7 +1249,17 @@ public class AutoNewShooterExtended extends LinearOpMode {
         return canRun() && !shooterFault;
     }
 
+    /** Waits for flower servo/intake steps even if the shooter has faulted. */
+    private void pauseForFlower(long milliseconds) {
+        ElapsedTime time = new ElapsedTime();
+        while (canRun() && time.milliseconds() < milliseconds) {
+            updateShooter();
+            sleep(5);
+        }
+    }
+
     private void stopShooter() {
+        intakeReverseActive = false;
         shooterEnabled = false;
         v2.stop();
         shooter.setPower(0);
@@ -1264,7 +1326,8 @@ public class AutoNewShooterExtended extends LinearOpMode {
         private static final double KF_SHOT_ACCEL_STD = 4500.0; // RPM/s
         private static final double SHOOTER_CURRENT_SOFT_A = 5.0; // NOT a hard hardware limit
         private static final long SHOOTER_CURRENT_TRIP_NS = 300_000_000L;
-        private static final double SHOOTER_LOW_BATTERY_STOP_V = 10.0;
+        private static final double SHOOTER_LOW_BATTERY_STOP_V = 9.0;
+        private static final long SHOOTER_LOW_BATTERY_TRIP_NS = 500_000_000L;
         // Characterization near 2550 only; mentor may increase this after validation.
         private static final double TESTED_TARGET_MAX_RPM = 3000.0;
         private static final double FALLBACK_KP_V_PER_RPM = 0.0024;
@@ -1368,6 +1431,7 @@ public class AutoNewShooterExtended extends LinearOpMode {
         private boolean shooterOn = false;
         private boolean shooterFault = false;
         private String shooterFaultReason = "";
+        private long lowBatterySinceNs;
         private boolean overspeedCoasting = false;
         private boolean rpmInRange = false;
         private boolean rpmReady = false; // strict test eligibility
@@ -1422,6 +1486,7 @@ public class AutoNewShooterExtended extends LinearOpMode {
             filterInitialized = false; speedObserver.reset(); modelHealth.pause();
             priorEncoderSampleNs = 0; timingSlow = false;
             overCurrentSinceNs = 0; currentLimited = false; currentDutyCap = 1;
+            lowBatterySinceNs = 0;
             lastLimitSampleNs = 0; rpmHistoryHead = rpmHistorySize = 0;
             averageRPM = filteredRPM = fastMeasuredRPM = Double.NaN;
             overspeedCoasting = false; shooterFault = false; shooterFaultReason = "";
@@ -2178,9 +2243,16 @@ public class AutoNewShooterExtended extends LinearOpMode {
                     && System.nanoTime() - lastVoltageReadNs <= EVIDENCE_MAX_GAP_NS;
             voltageAudit.record("CAL_VOLTAGE_FRESH", shooterBatteryV, "valid_fresh", shooterBatteryV, evidenceVoltageValid);
             if (shooterOn && !shooterFault && targetRPM > 0) {
+                boolean batteryLow = !voltageValid
+                        || voltageAudit.below("RUN_BATTERY_STOP", shooterBatteryV, SHOOTER_LOW_BATTERY_STOP_V);
+                if (batteryLow) {
+                    if (lowBatterySinceNs == 0) lowBatterySinceNs = now;
+                } else {
+                    lowBatterySinceNs = 0;
+                }
                 if (!measurementValid) failShooter("ENCODER READ FAULT");
                 else if (elapsed > 0.30 && previousPower > 0.10) failShooter("CONTROL LOOP TOO SLOW");
-                else if (!voltageValid || voltageAudit.below("RUN_BATTERY_STOP", shooterBatteryV, SHOOTER_LOW_BATTERY_STOP_V))
+                else if (batteryLow && now - lowBatterySinceNs >= SHOOTER_LOW_BATTERY_TRIP_NS)
                     failShooter("BATTERY LOW / SENSOR FAULT");
                 else if (!finite(shooterCurrentA)) failShooter("CURRENT SENSOR FAULT");
                 else if (spinupTimer.seconds() > 1.5
