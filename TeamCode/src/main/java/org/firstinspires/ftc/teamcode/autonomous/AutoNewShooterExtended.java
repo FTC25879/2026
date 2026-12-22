@@ -62,10 +62,10 @@ import java.util.Locale;
 public class AutoNewShooterExtended extends LinearOpMode {
 
     // ---------- Driver-adjustable during INIT ----------
-    private static final double DEFAULT_FIRST_FORWARD_IN = 8.0;
-    private static final double DEFAULT_SHOOTER_RPM = 2530.0;
+    private static final double DEFAULT_FIRST_FORWARD_IN = 12.0;
+    private static final double DEFAULT_SHOOTER_RPM = 2450.0;
     // Original Auto Shooter distance reference (24 + 58 = 82 inches).
-    // Keep the reference separate from the new 8-inch starting setting.
+    // Keep the reference separate from the new 12-inch starting setting.
     private static final double DISTANCE_REFERENCE_IN = 24.0;
     private double baseDistanceIn = 67.0;
     private double firstForwardIn = DEFAULT_FIRST_FORWARD_IN;
@@ -102,35 +102,44 @@ public class AutoNewShooterExtended extends LinearOpMode {
     // ---------- Field path ----------
     private static final double FIRST_DRIVE_POWER = 0.80;
     private static final double REPOSITION_POWER = 0.85;
-    private static final double LEFT_FIRST_IN = 28.0;
-    private static final double LEFT_LAST_IN = 26.0;
+    private static final double LEFT_FIRST_IN = 24.0;
+    private static final double LEFT_LAST_IN = 24.0;
 
     // ---------- Extended BIOBUZZ field geometry (144x144 in field, 18x18 in robot) ----------
-    // Reverse-tracked from A5 (Red) / F2 (Blue) Loading Zone park:
-    //   RED:  Start (63, 9)  -> Shoot (63, 17)  -> Park (9, 105)
-    //   BLUE: Start (81, 135)-> Shoot (81, 127) -> Park (135, 39)
+    // Start edge is 48 in (4 ft) from the Flower 1 / Loading Zone wall -> center 57 in from wall:
+    //   RED:  Start (57, 9)  -> Shoot (57, 21)  -> Opp. Shoot (57, 123) -> Park (9, 105)
+    //   BLUE: Start (87, 135)-> Shoot (87, 123) -> Opp. Shoot (87, 21)  -> Park (135, 39)
     private static final double FIELD_SIZE_IN = 144.0;
     private static final double ROBOT_SIZE_IN = 18.0;
     private static final double ROBOT_HALF_IN = ROBOT_SIZE_IN / 2.0; // 9.0 in
-    private static final double RED_START_X_IN = 63.0, RED_START_Y_IN = 9.0;
-    private static final double BLUE_START_X_IN = 81.0, BLUE_START_Y_IN = 135.0;
+    private static final double RED_START_X_IN = 57.0, RED_START_Y_IN = 9.0;
+    private static final double BLUE_START_X_IN = 87.0, BLUE_START_Y_IN = 135.0;
 
     // Own-half Flower near Loading Zone (same robot-local offset for RED & BLUE):
-    //   BLUE: East wall F4/F5 at (144, 96) -> RIGHT 46 in, BACK 31 in, turn 90 CW, FWD 8 in
-    //   RED:  West wall A2/A3 at (0, 48)   -> RIGHT 46 in, BACK 31 in, turn 90 CW, FWD 8 in
-    private static final double FLOWER_STRAFE_RIGHT_IN = 46.0;
-    private static final double FLOWER_BACK_IN = 31.0;
-    private static final double FLOWER_APPROACH_FORWARD_IN = 8.0;
+    //   BLUE: F4/F5 wall seam at (144, 96) -> 48 in from corner wall; staged at (123, 96) (12 in clear of wall)
+    //   RED:  A2/A3 wall seam at (0, 48)   -> 48 in from corner wall; staged at (21, 48) (12 in clear of wall)
+    //   Back distance is computed dynamically by flowerBackIn() so the Flower stays fixed when firstForwardIn changes.
+    private static final double FLOWER_WALL_ROW_IN = 48.0;
+    private static final double FLOWER_STRAFE_RIGHT_IN = 36.0; // nominal 57 -> 21 in from wall
+    private static final double FLOWER_DIAG_EXTRA_RIGHT_IN = 6.0; // compensates slip while leaving 4 in extra turn clearance
+    private static final double FLOWER_DIAG_BACK_ADJUST_IN = 3.5;  // pulled back 2.5 in from +6.0 to hit Flower 1 center
+    private static final double FLOWER_APPROACH_FORWARD_IN = 8.0; // reduced 1 in from 9.0 so it doesn't hit Flower 1
     private static final double FLOWER_DRIVE_POWER = 1.0;
     private static final double FLOWER_INTAKE_POWER = 1.0;
     private static final double INTAKE_REVERSE_SHOOTER_RPM = 300.0;
     private static final double INTAKE_REVERSE_MAX_DUTY = 0.45;
+    private static final double OPPOSITE_LANE_SHIFT_IN = 8.0;     // 4 in extra standoff -> x=111 (BLUE) / x=33 (RED)
+    private static final double OPPOSITE_LANE_TO_SHOOT2_IN = 24.0; // x=111 -> x=87 (BLUE) / x=33 -> x=57 (RED)
+    private static final double SECOND_FLOWER_LEFT_IN = 9.0;      // BLUE: D1/E1 (87 -> 96); RED: B6/C6 (57 -> 48)
     private static final long FLOWER_LOWER_MS = 450;
     private static final long FLOWER_INTAKE_MS = 2000;
+    private static final long SECOND_FLOWER_INTAKE_MS = 1500;
     private static final long FLOWER_RAISE_MS = 350;
     private boolean intakeReverseActive;
     private int revLastPos;
     private long revLastNs;
+    private boolean hasInitialYaw;
+    private double initialImuYaw;
 
     // Opposite-side crossing underneath center Hive frame (49.46 in wide, 30.6 in tall clearance).
     // Robot at x=63 (Red) / x=81 (Blue) spans 54..72 (Red) / 72..90 (Blue), clearing foot bars by ~6.7 in.
@@ -147,13 +156,14 @@ public class AutoNewShooterExtended extends LinearOpMode {
     private static final double PARK_RESERVE_SAME_SIDE_SEC = 5.5;
     private static final double PARK_RESERVE_OPPOSITE_SIDE_SEC = 2.8;
     private static final double MIN_TIME_FOR_FLOWER_SEC = 10.0;
+    private static final double MIN_TIME_FOR_SECOND_FLOWER_SEC = 6.0;
     private static final double MIN_TIME_FOR_UNDER_HIVE_SEC = 8.5;
 
-    // Optional Flower adapter servos (same hardware names & calibrated polarity as DualV31).
-    private static final double FLOWER1_STANDING_POSITION = 0.10;
-    private static final double FLOWER1_DOWN_POSITION = 0.75;
-    private static final double FLOWER2_STANDING_POSITION = 0.10;
-    private static final double FLOWER2_DOWN_POSITION = 0.75;
+    // Optional Flower adapter servos (same hardware names as DualV31; polarity swapped so INIT holds UP).
+    private static final double FLOWER1_STANDING_POSITION = 0.75;
+    private static final double FLOWER1_DOWN_POSITION = 0.10;
+    private static final double FLOWER2_STANDING_POSITION = 0.75;
+    private static final double FLOWER2_DOWN_POSITION = 0.10;
     private static final boolean FLOWER2_REVERSED = false;
 
     // Optional AprilTag camera check (same C270 640x480 cluster setup as DualV31).
@@ -174,7 +184,7 @@ public class AutoNewShooterExtended extends LinearOpMode {
     private static final double DRIVE_TICKS_PER_INCH = 560.0 / (Math.PI * (96.0 / 25.4));
     // Mecanum strafe loses distance due to sliding; adjust from measured travel.
     private static final double STRAFE_MULTIPLIER = 1.15;
-    private static final int POSITION_TOLERANCE_TICKS = 25;
+    private static final int POSITION_TOLERANCE_TICKS = 12; // ~0.25 in (was 25 ticks = ~0.53 in early stop)
 
     // ---------- Shooter: standalone Predictive V2 runtime controller ----------
     private static final double MAX_RPM_WAIT_SEC = 3.0; // FIRST shot only
@@ -256,7 +266,7 @@ public class AutoNewShooterExtended extends LinearOpMode {
             telemetry.addData("2. Backward after shooting", "%.0f inches", remainingForward());
             telemetry.addData("Base distance", "%.0f inches", baseDistanceIn);
             telemetry.addData("Own-side Flower", "RIGHT %.0f in, BACK %.0f in, 90° CW, FWD %.0f in",
-                    FLOWER_STRAFE_RIGHT_IN, FLOWER_BACK_IN, FLOWER_APPROACH_FORWARD_IN);
+                    FLOWER_STRAFE_RIGHT_IN, flowerBackIn(), FLOWER_APPROACH_FORWARD_IN);
             telemetry.addData("Under-Hive cross", "%.0f in", underHiveCrossIn());
             telemetry.addData("AprilTag filter (X)", allianceFilter);
             telemetry.addData("Camera", cameraStatus);
@@ -286,11 +296,14 @@ public class AutoNewShooterExtended extends LinearOpMode {
         lastWarning = "NONE";
         aprilTagCheckStatus = "NOT CHECKED";
         branchTaken = "INITIAL ONLY";
+        hasInitialYaw = imuInitialized && readShakeImu();
+        if (hasInitialYaw) initialImuYaw = imuYaw;
         String outcome = "UNEXPECTED EXIT";
         try {
             autoLog("START | initial=" + firstForwardIn + " | remaining=" + remainingForward()
                     + " | targetRPM=" + targetRPM + " | model=" + modelLoaded
-                    + " | imu=" + imuInitialized + " | cam=" + cameraStatus
+                    + " | imu=" + imuInitialized + " | yaw0=" + (hasInitialYaw ? String.format(Locale.US, "%.1f", initialImuYaw) : "N/A")
+                    + " | cam=" + cameraStatus
                     + " | flowers=" + flowerStatus + " | filter=" + allianceFilter);
             // Start launcher wheel immediately on START so it spins up during the first drive.
             ballPusher.setPower(0);
@@ -298,6 +311,8 @@ public class AutoNewShooterExtended extends LinearOpMode {
             setFlowersDown(false);
             if (modelLoaded) {
                 startShooter();
+                // Apply initial full-spinup command immediately before setting drive motor targets.
+                updateShooter();
             } else {
                 shooter.setPower(0);
             }
@@ -317,8 +332,10 @@ public class AutoNewShooterExtended extends LinearOpMode {
             // Turn launcher wheel OFF after first 4 shots before driving to the Flower.
             stopShooter();
 
-            // Extended sequence: visit own-half Flower, then drive directly to opposite shooting spot.
+            // Extended sequence: visit own-half Flower, drive via safe corridor to opposite shooting spot,
+            // shoot 2nd volley, optionally collect 2nd Flower (D1/E1 BLUE, B6/C6 RED), then park diagonally.
             boolean parkedFromOppositeSide = false;
+            boolean tookSecondFlower = false;
             if (canRun() && (AUTO_LIMIT_SEC - matchTimer.seconds()) >= MIN_TIME_FOR_FLOWER_SEC) {
                 boolean reachedOpposite = visitFlowerAndGoOpposite();
                 if (reachedOpposite && canRun()) {
@@ -327,6 +344,18 @@ public class AutoNewShooterExtended extends LinearOpMode {
                     if (modelLoaded && !shooterFault && canRun()) {
                         startShooter();
                         shootSecondVolley("OPPOSITE-SIDE VOLLEY", PARK_RESERVE_OPPOSITE_SIDE_SEC);
+                    }
+                    double timeLeftForSecondFlower = AUTO_LIMIT_SEC - matchTimer.seconds();
+                    if (canRun() && timeLeftForSecondFlower >= MIN_TIME_FOR_SECOND_FLOWER_SEC) {
+                        tookSecondFlower = visitSecondFlower();
+                        if (tookSecondFlower) {
+                            branchTaken = "2ND FLOWER -> DIAGONAL PARK";
+                            autoLog(branchTaken);
+                        }
+                    } else if (canRun()) {
+                        autoLog(String.format(Locale.US,
+                                "SKIPPING 2ND FLOWER (timeLeft=%.1fs < %.1fs)",
+                                timeLeftForSecondFlower, MIN_TIME_FOR_SECOND_FLOWER_SEC));
                     }
                     parkedFromOppositeSide = true;
                 } else if (canRun()) {
@@ -344,12 +373,15 @@ public class AutoNewShooterExtended extends LinearOpMode {
             setFlowersDown(false);
             v2.commandGate(false);
             if (parkedFromOppositeSide) {
-                // At opposite shooting spot (shooter already facing Hive):
-                //   LEFT (54 in) clears to Red x=9 / Blue x=135, BACKWARD (22 in) enters A5 / F2 Loading Zone.
-                runDriveStep(0, LEFT_FIRST_IN + LEFT_LAST_IN, REPOSITION_POWER,
-                        "Park opposite: LEFT to Loading Zone column");
-                runDriveStep(oppositeParkBackIn(), 0, REPOSITION_POWER,
-                        "Park opposite: BACK into Loading Zone");
+                // Proportional diagonal park stays >=4.5 in clear of Hive South/North edge (y=52.5 BLUE / 91.5 RED).
+                double parkLeft = tookSecondFlower
+                        ? (LEFT_FIRST_IN + LEFT_LAST_IN) - SECOND_FLOWER_LEFT_IN
+                        : (LEFT_FIRST_IN + LEFT_LAST_IN);
+                double parkBack = oppositeParkBackIn();
+                runDriveStep(parkBack, parkLeft, REPOSITION_POWER,
+                        tookSecondFlower
+                                ? "Park diagonal from 2nd Flower to Loading Zone"
+                                : "Park diagonal opposite to Loading Zone");
             } else {
                 // Original proven park path from primary shooting spot.
                 runDriveStep(0, -LEFT_FIRST_IN, REPOSITION_POWER, "Right 28 (clear Hive)");
@@ -829,16 +861,20 @@ public class AutoNewShooterExtended extends LinearOpMode {
      * Returns true if the robot reached the opposite shooting spot with shooter aimed at the Hive.
      */
     private boolean visitFlowerAndGoOpposite() {
-        double oppositeRunIn = Math.max(0.0, underHiveCrossIn() - FLOWER_BACK_IN);
-        autoLog("FLOWER TRIP START (DIRECT->OPPOSITE): DIAG (" + FLOWER_BACK_IN + ", -" + FLOWER_STRAFE_RIGHT_IN
-                + "), TURN -90, FWD " + FLOWER_APPROACH_FORWARD_IN + ", TURN -90, FWD " + oppositeRunIn
-                + ", RIGHT " + FLOWER_STRAFE_RIGHT_IN);
-        // Single proportional diagonal move: clears Hive corner (96.7, 91.5) by ~9.8 in on a straight line.
-        runDriveStep(FLOWER_BACK_IN, -FLOWER_STRAFE_RIGHT_IN, FLOWER_DRIVE_POWER, "Diagonal to own-side Flower");
+        double flowerBack = flowerBackIn();
+        double diagBackIn = Math.max(0.0, flowerBack + FLOWER_DIAG_BACK_ADJUST_IN);
+        double oppositeRunIn = Math.max(0.0, underHiveCrossIn() - flowerBack);
+        double diagRightIn = FLOWER_STRAFE_RIGHT_IN + FLOWER_DIAG_EXTRA_RIGHT_IN;
+        double finalRightIn = OPPOSITE_LANE_TO_SHOOT2_IN;
+        autoLog("FLOWER TRIP START (DIRECT->OPPOSITE): DIAG (" + diagBackIn + ", -" + diagRightIn
+                + "), TURN -90, FWD " + FLOWER_APPROACH_FORWARD_IN + ", TURN -90, RIGHT " + OPPOSITE_LANE_SHIFT_IN
+                + ", FWD " + oppositeRunIn + ", RIGHT " + finalRightIn);
+        // Single proportional diagonal move: stops 4 in farther from wall so both -90 deg turns clear the Flower.
+        runDriveStep(diagBackIn, -diagRightIn, FLOWER_DRIVE_POWER, "Diagonal to own-side Flower");
         if (!canRun()) return false;
 
-        // Turn 90 deg RIGHT (CW) so intake/flower adapter faces the wall Flower.
-        if (!turnByDegrees(-90.0)) {
+        // Turn to absolute startYaw - 90 deg (RIGHT / CW) so any diagonal twist is cancelled.
+        if (!turnToOffsetFromStart(-90.0)) {
             warnStep("FLOWER TURN -90 incomplete; skipping intake & direct route");
             return false;
         }
@@ -865,28 +901,67 @@ public class AutoNewShooterExtended extends LinearOpMode {
         if (FLOWER_RAISE_MS > 0) pauseForFlower(FLOWER_RAISE_MS);
         if (!canRun()) return false;
 
-        // Turn another 90 deg RIGHT (CW): BLUE faces South, RED faces North (shooter aimed straight at Hive).
-        if (!turnByDegrees(-90.0)) {
-            warnStep("DIRECT ROUTE TURN -90 incomplete; skipping opposite drive");
+        // Turn to absolute startYaw - 180 deg (BLUE faces South, RED faces North; shooter aimed straight at Hive).
+        if (!turnToOffsetFromStart(-180.0)) {
+            warnStep("DIRECT ROUTE TURN -180 incomplete; skipping opposite drive");
             return false;
         }
         if (!canRun()) return false;
 
         // Keep shooter OFF while driving to the opposite shooting spot (starts only after arrival).
 
-        // Drive straight along the open side lane (21.3 in clear of Hive, 8 in clear of wall) to opposite shoot row.
-        runDriveStep(-oppositeRunIn, 0, UNDER_HIVE_DRIVE_POWER,
-                String.format(Locale.US, "Direct FWD %.0f in to opposite row", oppositeRunIn));
+        // Safe corridor between Hive (x=96.7) and 18x18 partner flush in F2 (x=126..144):
+        // shift RIGHT 8 in from the extra-standoff turn spot into x=111 (BLUE) / x=33 (RED).
+        runDriveStep(0, -OPPOSITE_LANE_SHIFT_IN, FLOWER_DRIVE_POWER,
+                String.format(Locale.US, "RIGHT %.0f in to safe corridor", OPPOSITE_LANE_SHIFT_IN));
         if (!canRun()) return false;
 
-        // Strafe RIGHT into the opposite shooting spot (26.5 in clear of Hive, 8 in clear of wall).
-        runDriveStep(0, -FLOWER_STRAFE_RIGHT_IN, FLOWER_DRIVE_POWER, "RIGHT to opposite shooting spot");
+        runDriveStep(-oppositeRunIn, 0, UNDER_HIVE_DRIVE_POWER,
+                String.format(Locale.US, "Direct FWD %.0f in (safe lane)", oppositeRunIn));
+        if (!canRun()) return false;
+
+        // Strafe RIGHT into the opposite shooting spot (22.5 in clear of Hive at 12 in start).
+        runDriveStep(0, -finalRightIn, FLOWER_DRIVE_POWER,
+                String.format(Locale.US, "RIGHT %.0f in to opposite shooting spot", finalRightIn));
         autoLog("FLOWER -> OPPOSITE SHOOT FINISHED");
         return canRun();
     }
 
-    /** In-place IMU turn by deltaDeg (+ = LEFT / CCW, - = RIGHT / CW) using proven SHAKE_TURN_SIGN. */
-    private boolean turnByDegrees(double deltaDeg) {
+    /**
+     * Collects Pollen from the 2nd Flower right beside the opposite shooting spot (no turns needed):
+     *   BLUE: D1/E1 at (96, 0)   -> LEFT 15 in, FWD firstForwardIn (12 in), dwell, BACK firstForwardIn
+     *   RED:  B6/C6 at (48, 144) -> LEFT 15 in, FWD firstForwardIn (12 in), dwell, BACK firstForwardIn
+     * Leaves the robot 15 in closer to Loading Zone F2 / A5 for the diagonal park.
+     */
+    private boolean visitSecondFlower() {
+        autoLog("2ND FLOWER START: LEFT " + SECOND_FLOWER_LEFT_IN + " in, FWD " + firstForwardIn
+                + " in, dwell=" + SECOND_FLOWER_INTAKE_MS + " ms");
+        // Stop shooting wheel and spin intake + reverse shooter (-300 RPM) while lowering arms on the move.
+        stopShooter();
+        ballPusher.setPower(FLOWER_INTAKE_POWER);
+        startShooterReverseIntake();
+        setFlowersDown(true);
+
+        // Strafe LEFT 9 in to line up squarely with the Flower opening (12 in clear of wall at default).
+        runDriveStep(0, SECOND_FLOWER_LEFT_IN, FLOWER_DRIVE_POWER, "LEFT 9 to 2nd Flower (arms lowering)");
+        if (!canRun()) return false;
+
+        // Push straight in to collect Pollen, dwell, then back straight out.
+        runDriveStep(-firstForwardIn, 0, FLOWER_DRIVE_POWER, "Approach 2nd Flower (intake ON)");
+        autoLog("2ND FLOWER INTAKE WAIT START (" + SECOND_FLOWER_INTAKE_MS + " ms)");
+        pauseForFlower(SECOND_FLOWER_INTAKE_MS);
+        autoLog("2ND FLOWER INTAKE WAIT DONE");
+
+        runDriveStep(firstForwardIn, 0, FLOWER_DRIVE_POWER, "Back away from 2nd Flower");
+        ballPusher.setPower(0);
+        stopShooterReverseIntake();
+        setFlowersDown(false);
+        autoLog("2ND FLOWER FINISHED");
+        return canRun();
+    }
+
+    /** In-place IMU turn to an absolute offset from the START heading (+ = LEFT / CCW, - = RIGHT / CW). */
+    private boolean turnToOffsetFromStart(double offsetDeg) {
         if (!canRun()) return false;
         if (!imuInitialized) {
             warnStep("TURN skipped: IMU not available");
@@ -896,7 +971,11 @@ public class AutoNewShooterExtended extends LinearOpMode {
             warnStep("TURN skipped: IMU read failed");
             return false;
         }
-        double targetYaw = AngleUnit.normalizeDegrees(imuYaw + deltaDeg);
+        double targetYaw = hasInitialYaw
+                ? AngleUnit.normalizeDegrees(initialImuYaw + offsetDeg)
+                : AngleUnit.normalizeDegrees(imuYaw + offsetDeg);
+        autoLog(String.format(Locale.US, "TURN START: offset=%.1f | curYaw=%.1f | targetYaw=%.1f",
+                offsetDeg, imuYaw, targetYaw));
         autoMotion = true;
         ElapsedTime timer = new ElapsedTime();
         long stableSince = 0;
@@ -912,6 +991,7 @@ public class AutoNewShooterExtended extends LinearOpMode {
                     if (inBand && Math.abs(imuRate) <= 10.0) {
                         if (stableSince == 0) stableSince = imuSampleNs;
                         if (imuSampleNs - stableSince >= TURN_180_STABLE_MS * 1_000_000L) {
+                            autoLog(String.format(Locale.US, "TURN DONE: yaw=%.1f | err=%.1f", imuYaw, error));
                             return true;
                         }
                     } else {
@@ -977,12 +1057,17 @@ public class AutoNewShooterExtended extends LinearOpMode {
         autoLog(label + " DONE | gates=" + gateCycles);
     }
 
+    /** Dynamic backward distance from primary shooting spot to the fixed Flower row (y=96 BLUE / y=48 RED). */
+    private double flowerBackIn() {
+        return Math.max(0.0, FLOWER_WALL_ROW_IN - ROBOT_HALF_IN - firstForwardIn);
+    }
+
     /** Straight distance from primary shooting spot under Hive to opposite shooting spot. */
     private double underHiveCrossIn() {
         return Math.max(0.0, FIELD_SIZE_IN - 2.0 * ROBOT_HALF_IN - 2.0 * firstForwardIn);
     }
 
-    /** After turning 180 deg at opposite shooting spot, backward distance to Loading Zone row. */
+    /** After turning to face away from Hive at opposite shooting spot, backward distance to Loading Zone row. */
     private double oppositeParkBackIn() {
         double oppositeY = FIELD_SIZE_IN - ROBOT_HALF_IN - firstForwardIn;
         double parkY = ROBOT_HALF_IN + firstForwardIn + remainingForward();
@@ -1359,8 +1444,9 @@ public class AutoNewShooterExtended extends LinearOpMode {
         private static final long RPM_HISTORY_MAX_GAP_NS = 300_000_000L;
         private static final long VOLTAGE_READ_NS = 100_000_000L;
         private static final long VOLTAGE_MAX_AGE_NS = 500_000_000L;
-        private static final double START_POWER = 0.55;
-        private static final double STARTUP_POWER_RAMP_PER_S = 0.60;
+        // Allow immediate full power on spin-up (still clamped by currentDutyCap at SHOOTER_CURRENT_SOFT_A).
+        private static final double START_POWER = 1.0;
+        private static final double STARTUP_POWER_RAMP_PER_S = 0.0;
         private static final double OVERSPEED_SAFETY_RPM = 300.0; // exceptional coast only
         private static final double RPM_READY_BAND = 10.0;
         private static final double RPM_FAST_READY_BAND = 25.0;
