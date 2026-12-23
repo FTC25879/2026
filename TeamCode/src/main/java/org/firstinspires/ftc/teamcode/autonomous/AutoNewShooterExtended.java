@@ -100,7 +100,7 @@ public class AutoNewShooterExtended extends LinearOpMode {
     private static final long IMU_MAX_AGE_NS = 100_000_000L;
 
     // ---------- Field path ----------
-    private static final double FIRST_DRIVE_POWER = 0.80;
+    private static final double FIRST_DRIVE_POWER = 1.0;
     private static final double REPOSITION_POWER = 0.85;
     private static final double LEFT_FIRST_IN = 24.0;
     private static final double LEFT_LAST_IN = 24.0;
@@ -121,18 +121,20 @@ public class AutoNewShooterExtended extends LinearOpMode {
     //   Back distance is computed dynamically by flowerBackIn() so the Flower stays fixed when firstForwardIn changes.
     private static final double FLOWER_WALL_ROW_IN = 48.0;
     private static final double FLOWER_STRAFE_RIGHT_IN = 36.0; // nominal 57 -> 21 in from wall
-    private static final double FLOWER_DIAG_EXTRA_RIGHT_IN = 6.0; // compensates slip while leaving 4 in extra turn clearance
-    private static final double FLOWER_DIAG_BACK_ADJUST_IN = 3.5;  // pulled back 2.5 in from +6.0 to hit Flower 1 center
-    private static final double FLOWER_APPROACH_FORWARD_IN = 8.0; // reduced 1 in from 9.0 so it doesn't hit Flower 1
+    private static final double FLOWER_DIAG_EXTRA_RIGHT_IN = 3.0; // pulled back 3 in from 6.0 for safer turning & arm lowering
+    private static final double FLOWER_DIAG_BACK_ADJUST_IN = 4.0;  // +0.5 in from 3.5 to center Flower 1 alignment
+    private static final double FLOWER_APPROACH_FORWARD_IN = 12.0; // +3 in for extra standoff + 1 in deeper into Flower 1
     private static final double FLOWER_DRIVE_POWER = 1.0;
     private static final double FLOWER_INTAKE_POWER = 1.0;
     private static final double INTAKE_REVERSE_SHOOTER_RPM = 300.0;
     private static final double INTAKE_REVERSE_MAX_DUTY = 0.45;
-    private static final double OPPOSITE_LANE_SHIFT_IN = 8.0;     // 4 in extra standoff -> x=111 (BLUE) / x=33 (RED)
+    private static final double OPPOSITE_LANE_SHIFT_IN = 5.0;     // adjusted for 3 in extra standoff -> x=111 (BLUE) / x=33 (RED)
     private static final double OPPOSITE_LANE_TO_SHOOT2_IN = 24.0; // x=111 -> x=87 (BLUE) / x=33 -> x=57 (RED)
     private static final double SECOND_FLOWER_LEFT_IN = 9.0;      // BLUE: D1/E1 (87 -> 96); RED: B6/C6 (57 -> 48)
     private static final long FLOWER_LOWER_MS = 450;
     private static final long FLOWER_INTAKE_MS = 2000;
+    private static final double FLOWER_SHAKE_BACK_IN = 1.5; // quick back/forward pump to unstick bridged Pollen
+    private static final long FLOWER_INTAKE_PHASE_MS = 650;
     private static final long SECOND_FLOWER_INTAKE_MS = 1500;
     private static final long FLOWER_RAISE_MS = 350;
     private boolean intakeReverseActive;
@@ -145,11 +147,11 @@ public class AutoNewShooterExtended extends LinearOpMode {
     // Robot at x=63 (Red) / x=81 (Blue) spans 54..72 (Red) / 72..90 (Blue), clearing foot bars by ~6.7 in.
     private static final double UNDER_HIVE_DRIVE_POWER = 0.85;
     private static final double TURN_180_MIN_POWER = 0.20;
-    private static final double TURN_180_MAX_POWER = 0.80;
+    private static final double TURN_180_MAX_POWER = 0.90;
     private static final double TURN_180_KP = 0.022;
     private static final double TURN_180_KD = 0.002;
     private static final double TURN_180_TOLERANCE_DEG = 2.5;
-    private static final long TURN_180_STABLE_MS = 60;
+    private static final long TURN_180_STABLE_MS = 0;
     private static final long TURN_180_TIMEOUT_MS = 2200;
 
     // Time budgets so the robot always attempts to Park before the 30.0 s limit.
@@ -869,55 +871,76 @@ public class AutoNewShooterExtended extends LinearOpMode {
         autoLog("FLOWER TRIP START (DIRECT->OPPOSITE): DIAG (" + diagBackIn + ", -" + diagRightIn
                 + "), TURN -90, FWD " + FLOWER_APPROACH_FORWARD_IN + ", TURN -90, RIGHT " + OPPOSITE_LANE_SHIFT_IN
                 + ", FWD " + oppositeRunIn + ", RIGHT " + finalRightIn);
-        // Single proportional diagonal move: stops 4 in farther from wall so both -90 deg turns clear the Flower.
-        runDriveStep(diagBackIn, -diagRightIn, FLOWER_DRIVE_POWER, "Diagonal to own-side Flower");
+        // Start intake, reverse shooter (-300 RPM), and lower flower arms IN PARALLEL with the diagonal move
+        // so there is zero setup pause between finishing the diagonal and starting the -90 deg turn.
+        ballPusher.setPower(FLOWER_INTAKE_POWER);
+        startShooterReverseIntake();
+        setFlowersDown(true);
+        runDriveStep(diagBackIn, -diagRightIn, FLOWER_DRIVE_POWER, "Diagonal to own-side Flower (arms lowering)");
         if (!canRun()) return false;
 
-        // Turn to absolute startYaw - 90 deg (RIGHT / CW) so any diagonal twist is cancelled.
+        // Turn immediately to absolute startYaw - 90 deg (RIGHT / CW) so any diagonal twist is cancelled.
         if (!turnToOffsetFromStart(-90.0)) {
+            ballPusher.setPower(0);
+            stopShooterReverseIntake();
+            setFlowersDown(false);
             warnStep("FLOWER TURN -90 incomplete; skipping intake & direct route");
             return false;
         }
         if (!canRun()) return false;
 
-        // Start intake + reverse shooter wheel (-300 RPM) BEFORE dropping the flower arms.
-        ballPusher.setPower(FLOWER_INTAKE_POWER);
-        startShooterReverseIntake();
-
-        // Lower adapter on intake side before pushing up to the Flower bottom opening.
-        setFlowersDown(true);
-        pauseForFlower(FLOWER_LOWER_MS);
-
         runDriveStep(-FLOWER_APPROACH_FORWARD_IN, 0, FLOWER_DRIVE_POWER, "Approach Flower (intake ON)");
-        autoLog("FLOWER INTAKE WAIT START (" + FLOWER_INTAKE_MS + " ms, rev=-" + INTAKE_REVERSE_SHOOTER_RPM + " RPM)");
-        pauseForFlower(FLOWER_INTAKE_MS);
+        autoLog("FLOWER INTAKE PUMP START (" + FLOWER_INTAKE_PHASE_MS + " ms x2, shake=" + FLOWER_SHAKE_BACK_IN + " in)");
+        pauseForFlower(FLOWER_INTAKE_PHASE_MS);
+        // Quick back/forward pump to break up bridged/stuck Pollen inside the Flower chute.
+        runDriveStep(FLOWER_SHAKE_BACK_IN, 0, FLOWER_DRIVE_POWER, "Flower shake BACK");
+        runDriveStep(-FLOWER_SHAKE_BACK_IN, 0, FLOWER_DRIVE_POWER, "Flower shake FWD");
+        pauseForFlower(FLOWER_INTAKE_PHASE_MS);
         autoLog("FLOWER INTAKE WAIT DONE");
 
-        // Back away, then stop intake, stop reverse shooter, and raise adapter.
+        // Back away and raise arms IN PARALLEL with the -180 deg turn.
+        // Keep intake + reverse shooter (-300 RPM) running until halfway to the 2nd shooting spot.
         runDriveStep(FLOWER_APPROACH_FORWARD_IN, 0, FLOWER_DRIVE_POWER, "Back away from Flower");
-        ballPusher.setPower(0);
-        stopShooterReverseIntake();
         setFlowersDown(false);
-        if (FLOWER_RAISE_MS > 0) pauseForFlower(FLOWER_RAISE_MS);
-        if (!canRun()) return false;
+        if (!canRun()) {
+            ballPusher.setPower(0);
+            stopShooterReverseIntake();
+            return false;
+        }
 
         // Turn to absolute startYaw - 180 deg (BLUE faces South, RED faces North; shooter aimed straight at Hive).
         if (!turnToOffsetFromStart(-180.0)) {
+            ballPusher.setPower(0);
+            stopShooterReverseIntake();
             warnStep("DIRECT ROUTE TURN -180 incomplete; skipping opposite drive");
             return false;
         }
-        if (!canRun()) return false;
-
-        // Keep shooter OFF while driving to the opposite shooting spot (starts only after arrival).
+        if (!canRun()) {
+            ballPusher.setPower(0);
+            stopShooterReverseIntake();
+            return false;
+        }
 
         // Safe corridor between Hive (x=96.7) and 18x18 partner flush in F2 (x=126..144):
-        // shift RIGHT 8 in from the extra-standoff turn spot into x=111 (BLUE) / x=33 (RED).
+        // shift RIGHT 5 in from the extra-standoff turn spot into x=111 (BLUE) / x=33 (RED).
         runDriveStep(0, -OPPOSITE_LANE_SHIFT_IN, FLOWER_DRIVE_POWER,
                 String.format(Locale.US, "RIGHT %.0f in to safe corridor", OPPOSITE_LANE_SHIFT_IN));
+        if (!canRun()) {
+            ballPusher.setPower(0);
+            stopShooterReverseIntake();
+            return false;
+        }
+
+        // Split the safe-lane run at its midpoint so intake + reverse shooter stop halfway to Shoot 2.
+        double halfOppositeRunIn = oppositeRunIn / 2.0;
+        runDriveStep(-halfOppositeRunIn, 0, UNDER_HIVE_DRIVE_POWER,
+                String.format(Locale.US, "Direct FWD %.1f in (intake ON, first half)", halfOppositeRunIn));
+        ballPusher.setPower(0);
+        stopShooterReverseIntake();
         if (!canRun()) return false;
 
-        runDriveStep(-oppositeRunIn, 0, UNDER_HIVE_DRIVE_POWER,
-                String.format(Locale.US, "Direct FWD %.0f in (safe lane)", oppositeRunIn));
+        runDriveStep(-halfOppositeRunIn, 0, UNDER_HIVE_DRIVE_POWER,
+                String.format(Locale.US, "Direct FWD %.1f in (intake OFF, second half)", halfOppositeRunIn));
         if (!canRun()) return false;
 
         // Strafe RIGHT into the opposite shooting spot (22.5 in clear of Hive at 12 in start).
@@ -976,47 +999,43 @@ public class AutoNewShooterExtended extends LinearOpMode {
                 : AngleUnit.normalizeDegrees(imuYaw + offsetDeg);
         autoLog(String.format(Locale.US, "TURN START: offset=%.1f | curYaw=%.1f | targetYaw=%.1f",
                 offsetDeg, imuYaw, targetYaw));
+        for (DcMotor motor : driveMotors()) {
+            motor.setMode(DcMotor.RunMode.RUN_WITHOUT_ENCODER);
+        }
         autoMotion = true;
         ElapsedTime timer = new ElapsedTime();
-        long stableSince = 0;
         long lastSample = 0;
+        boolean firstIter = true;
         try {
             while (canRun() && timer.milliseconds() < TURN_180_TIMEOUT_MS) {
                 updateShooter();
-                if (!readShakeImu()) return false;
+                if (firstIter) {
+                    firstIter = false;
+                } else if (!readShakeImu()) {
+                    return false;
+                }
                 double error = headingDelta(targetYaw, imuYaw);
                 boolean inBand = Math.abs(error) <= TURN_180_TOLERANCE_DEG;
+                if (inBand) {
+                    // Exit immediately on entering the target band (no post-turn hover).
+                    autoLog(String.format(Locale.US, "TURN DONE: yaw=%.1f | err=%.1f", imuYaw, error));
+                    return true;
+                }
                 if (imuSampleNs != lastSample) {
                     lastSample = imuSampleNs;
-                    if (inBand && Math.abs(imuRate) <= 10.0) {
-                        if (stableSince == 0) stableSince = imuSampleNs;
-                        if (imuSampleNs - stableSince >= TURN_180_STABLE_MS * 1_000_000L) {
-                            autoLog(String.format(Locale.US, "TURN DONE: yaw=%.1f | err=%.1f", imuYaw, error));
-                            return true;
-                        }
-                    } else {
-                        stableSince = 0;
-                    }
                 }
-                if (inBand) {
-                    stopDrive();
-                } else {
-                    double direction = Math.signum(error);
-                    double alongRate = direction * imuRate;
-                    double power = Range.clip(
-                            TURN_180_KP * Math.abs(error) - TURN_180_KD * alongRate,
-                            TURN_180_MIN_POWER, TURN_180_MAX_POWER);
-                    setShakeTurn(direction * power);
-                }
+                double direction = Math.signum(error);
+                double alongRate = direction * imuRate;
+                double power = Range.clip(
+                        TURN_180_KP * Math.abs(error) - TURN_180_KD * alongRate,
+                        TURN_180_MIN_POWER, TURN_180_MAX_POWER);
+                setShakeTurn(direction * power);
                 sleep(10);
             }
             return false;
         } finally {
             stopDrive();
             autoMotion = false;
-            for (DcMotor motor : driveMotors()) {
-                motor.setMode(DcMotor.RunMode.RUN_USING_ENCODER);
-            }
         }
     }
 
@@ -1173,6 +1192,8 @@ public class AutoNewShooterExtended extends LinearOpMode {
         double timeout = Math.max(2.0, distance / (10.0 * Math.max(0.10, speed)) + 2.0);
         boolean encoderMoved = largestDelta <= POSITION_TOLERANCE_TICKS;
         boolean arrived = false;
+        int bestMaxError = Integer.MAX_VALUE;
+        long lastProgressNs = System.nanoTime();
         String driveReason = "TIMEOUT / STOP";
         ElapsedTime driveTelemetryTimer = new ElapsedTime();
         while (canRun() && moveTimer.seconds() < timeout) {
@@ -1186,6 +1207,16 @@ public class AutoNewShooterExtended extends LinearOpMode {
             }
             if (minTravel > 15) encoderMoved = true;
             if (maxError <= POSITION_TOLERANCE_TICKS) {
+                arrived = true;
+                break;
+            }
+            long nowNs = System.nanoTime();
+            if (maxError + 8 < bestMaxError) {
+                bestMaxError = maxError;
+                lastProgressNs = nowNs;
+            } else if (maxError <= 60 && (nowNs - lastProgressNs) >= 120_000_000L) {
+                // Exit instead of hanging when low-power diagonal wheels stall on tile friction near target.
+                autoLog(String.format(Locale.US, "DRIVE SETTLED EARLY: %s | maxError=%d ticks", label, maxError));
                 arrived = true;
                 break;
             }
@@ -1206,7 +1237,6 @@ public class AutoNewShooterExtended extends LinearOpMode {
         }
         stopDrive();
         autoMotion = false;
-        for (DcMotor motor : motors) motor.setMode(DcMotor.RunMode.RUN_USING_ENCODER);
         if (!arrived) {
             StringBuilder details = new StringBuilder(driveReason);
             String[] names = {"FL", "BL", "FR", "BR"};
