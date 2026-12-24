@@ -481,7 +481,7 @@ public class AndroidPredictiveShooterDualV31 extends LinearOpMode {
     private String logName = "OFF";
 
     // Original fixed gate positions/timing. No INIT or match adjustments.
-    private static final double GATE_CLOSED = 0.189;
+    private static final double GATE_CLOSED = 0.170; // pulled back slightly from 0.189 to close ~0.25-0.5 in further
     private static final double GATE_DEFAULT_OPEN = 0.349;
     private static final long GATE_OPEN_MS = 150;
     private static final long GATE_RESET_MS = 250;

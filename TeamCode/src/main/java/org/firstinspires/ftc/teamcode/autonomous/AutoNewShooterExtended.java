@@ -100,7 +100,7 @@ public class AutoNewShooterExtended extends LinearOpMode {
     private static final long IMU_MAX_AGE_NS = 100_000_000L;
 
     // ---------- Field path ----------
-    private static final double FIRST_DRIVE_POWER = 1.0;
+    private static final double FIRST_DRIVE_POWER = 0.85; // reduced from 1.0 to limit startup current sag during spin-up
     private static final double REPOSITION_POWER = 0.85;
     private static final double LEFT_FIRST_IN = 24.0;
     private static final double LEFT_LAST_IN = 24.0;
@@ -125,11 +125,16 @@ public class AutoNewShooterExtended extends LinearOpMode {
     private static final double FLOWER_DIAG_BACK_ADJUST_IN = 4.0;  // +0.5 in from 3.5 to center Flower 1 alignment
     private static final double FLOWER_APPROACH_FORWARD_IN = 12.0; // +3 in for extra standoff + 1 in deeper into Flower 1
     private static final double FLOWER_DRIVE_POWER = 1.0;
-    private static final double FLOWER_INTAKE_POWER = 1.0;
+    private static final double FLOWER_INTAKE_POWER = 0.90;       // strong pull-through torque without slamming at full 1.0
+    private static final double FLOWER_INTAKE_BURP_POWER = -0.50; // firm enough to break a jam (still <~half a turn)
+    private static final long FLOWER_INTAKE_BURP_MS = 160;        // hard-capped reverse pulse before shaking back
     private static final double INTAKE_REVERSE_SHOOTER_RPM = 300.0;
     private static final double INTAKE_REVERSE_MAX_DUTY = 0.45;
     private static final double OPPOSITE_LANE_SHIFT_IN = 5.0;     // adjusted for 3 in extra standoff -> x=111 (BLUE) / x=33 (RED)
-    private static final double OPPOSITE_LANE_TO_SHOOT2_IN = 24.0; // x=111 -> x=87 (BLUE) / x=33 -> x=57 (RED)
+    private static final double OPPOSITE_LANE_TO_SHOOT2_IN = 26.5; // -0.5 in from 27.0
+    private static final double OPPOSITE_RUN_EXTRA_IN = 9.0;       // pulled back 1.5 in from 10.5 (FWD 84.0 in)
+    private static final double OPPOSITE_STRAFE_FWD_BIAS = 0.10;   // cancels ~4 in backward drift during RIGHT strafe
+    private static final double PARK_SHIFT_TOWARD_WALL_IN = 6.0;   // parks in F2/A5 half nearest perpendicular wall (y=33 BLUE / y=111 RED)
     private static final double SECOND_FLOWER_LEFT_IN = 9.0;      // BLUE: D1/E1 (87 -> 96); RED: B6/C6 (57 -> 48)
     private static final long FLOWER_LOWER_MS = 450;
     private static final long FLOWER_INTAKE_MS = 2000;
@@ -138,6 +143,7 @@ public class AutoNewShooterExtended extends LinearOpMode {
     private static final long SECOND_FLOWER_INTAKE_MS = 1500;
     private static final long FLOWER_RAISE_MS = 350;
     private boolean intakeReverseActive;
+    private boolean stopIntakeAtMidpoint;
     private int revLastPos;
     private long revLastNs;
     private boolean hasInitialYaw;
@@ -192,9 +198,10 @@ public class AutoNewShooterExtended extends LinearOpMode {
     private static final double MAX_RPM_WAIT_SEC = 3.0; // FIRST shot only
     private static final double SECOND_VOLLEY_RPM_WAIT_SEC = 2.0;
     private static final int SHOTS = 4;
+    private static final int SECOND_VOLLEY_SHOTS = 6; // extra 2 pulses catch late-arriving balls (guarded by park deadline)
     private static final long GATE_OPEN_MS = 150; // match Dec 10 V2 TeleOp
     private static final long GATE_CLOSE_MS = 250;
-    private static final double GATE_CLOSED = 0.189;
+    private static final double GATE_CLOSED = 0.170; // matched to DualV31
 
     // Global autonomous deadline. Local safety limits still protect each mechanism.
     private static final double AUTO_LIMIT_SEC = 30.0;
@@ -385,10 +392,12 @@ public class AutoNewShooterExtended extends LinearOpMode {
                                 ? "Park diagonal from 2nd Flower to Loading Zone"
                                 : "Park diagonal opposite to Loading Zone");
             } else {
-                // Original proven park path from primary shooting spot.
-                runDriveStep(0, -LEFT_FIRST_IN, REPOSITION_POWER, "Right 28 (clear Hive)");
-                runDriveStep(remainingForward(), 0, REPOSITION_POWER, "Backward remaining");
-                runDriveStep(0, -LEFT_LAST_IN, REPOSITION_POWER, "Right 26 (enter Loading Zone)");
+                // Fallback park path from primary shooting spot (open-loop + IMU strafes match TeleOp).
+                strafeOpenLoopWithImu(-LEFT_FIRST_IN, 0.65, 0.0,
+                        String.format(Locale.US, "RIGHT %.0f (clear Hive)", LEFT_FIRST_IN));
+                runDriveStep(remainingForward() + PARK_SHIFT_TOWARD_WALL_IN, 0, REPOSITION_POWER, "Backward remaining");
+                strafeOpenLoopWithImu(-LEFT_LAST_IN, 0.65, 0.0,
+                        String.format(Locale.US, "RIGHT %.0f (enter Loading Zone)", LEFT_LAST_IN));
             }
 
             // Once the path is done, do not repeat it or keep motors running.
@@ -865,12 +874,13 @@ public class AutoNewShooterExtended extends LinearOpMode {
     private boolean visitFlowerAndGoOpposite() {
         double flowerBack = flowerBackIn();
         double diagBackIn = Math.max(0.0, flowerBack + FLOWER_DIAG_BACK_ADJUST_IN);
-        double oppositeRunIn = Math.max(0.0, underHiveCrossIn() - flowerBack);
+        double oppositeRunIn = Math.max(0.0, underHiveCrossIn() - flowerBack + OPPOSITE_RUN_EXTRA_IN);
         double diagRightIn = FLOWER_STRAFE_RIGHT_IN + FLOWER_DIAG_EXTRA_RIGHT_IN;
         double finalRightIn = OPPOSITE_LANE_TO_SHOOT2_IN;
+        double backOutToSafeLaneIn = FLOWER_APPROACH_FORWARD_IN + OPPOSITE_LANE_SHIFT_IN;
         autoLog("FLOWER TRIP START (DIRECT->OPPOSITE): DIAG (" + diagBackIn + ", -" + diagRightIn
-                + "), TURN -90, FWD " + FLOWER_APPROACH_FORWARD_IN + ", TURN -90, RIGHT " + OPPOSITE_LANE_SHIFT_IN
-                + ", FWD " + oppositeRunIn + ", RIGHT " + finalRightIn);
+                + "), TURN -90, FWD " + FLOWER_APPROACH_FORWARD_IN + ", BACK " + backOutToSafeLaneIn
+                + ", TURN -180, FWD " + oppositeRunIn + ", RIGHT " + finalRightIn);
         // Start intake, reverse shooter (-300 RPM), and lower flower arms IN PARALLEL with the diagonal move
         // so there is zero setup pause between finishing the diagonal and starting the -90 deg turn.
         ballPusher.setPower(FLOWER_INTAKE_POWER);
@@ -893,18 +903,25 @@ public class AutoNewShooterExtended extends LinearOpMode {
         autoLog("FLOWER INTAKE PUMP START (" + FLOWER_INTAKE_PHASE_MS + " ms x2, shake=" + FLOWER_SHAKE_BACK_IN + " in)");
         pauseForFlower(FLOWER_INTAKE_PHASE_MS);
         // Quick back/forward pump to break up bridged/stuck Pollen inside the Flower chute.
+        // Gentle brief reverse nudge (100 ms at -0.30) to unpinch wedged balls without spinning multiple turns,
+        // then immediately resume forward intake during the back/forward pump.
+        ballPusher.setPower(FLOWER_INTAKE_BURP_POWER);
+        pauseForFlower(FLOWER_INTAKE_BURP_MS);
+        ballPusher.setPower(FLOWER_INTAKE_POWER);
         runDriveStep(FLOWER_SHAKE_BACK_IN, 0, FLOWER_DRIVE_POWER, "Flower shake BACK");
         runDriveStep(-FLOWER_SHAKE_BACK_IN, 0, FLOWER_DRIVE_POWER, "Flower shake FWD");
         pauseForFlower(FLOWER_INTAKE_PHASE_MS);
         autoLog("FLOWER INTAKE WAIT DONE");
 
-        // Back away and raise arms IN PARALLEL with the -180 deg turn.
-        // Keep intake + reverse shooter (-300 RPM) running until halfway to the 2nd shooting spot.
-        runDriveStep(FLOWER_APPROACH_FORWARD_IN, 0, FLOWER_DRIVE_POWER, "Back away from Flower");
-        setFlowersDown(false);
+        // Back straight out to the safe lane (12 + 5 = 17 in) in one move, removing the post-turn RIGHT 5 in jog
+        // and giving +5 in more clearance from the Flower during the -180 deg turn.
+        // Keep intake, reverse shooter (-300 RPM), and flower arms DOWN until halfway to the 2nd shooting spot.
+        runDriveStep(backOutToSafeLaneIn, 0, FLOWER_DRIVE_POWER,
+                String.format(Locale.US, "Back away %.0f in to safe corridor", backOutToSafeLaneIn));
         if (!canRun()) {
             ballPusher.setPower(0);
             stopShooterReverseIntake();
+            setFlowersDown(false);
             return false;
         }
 
@@ -912,49 +929,128 @@ public class AutoNewShooterExtended extends LinearOpMode {
         if (!turnToOffsetFromStart(-180.0)) {
             ballPusher.setPower(0);
             stopShooterReverseIntake();
+            setFlowersDown(false);
             warnStep("DIRECT ROUTE TURN -180 incomplete; skipping opposite drive");
             return false;
         }
         if (!canRun()) {
             ballPusher.setPower(0);
             stopShooterReverseIntake();
+            setFlowersDown(false);
             return false;
         }
 
-        // Safe corridor between Hive (x=96.7) and 18x18 partner flush in F2 (x=126..144):
-        // shift RIGHT 5 in from the extra-standoff turn spot into x=111 (BLUE) / x=33 (RED).
-        runDriveStep(0, -OPPOSITE_LANE_SHIFT_IN, FLOWER_DRIVE_POWER,
-                String.format(Locale.US, "RIGHT %.0f in to safe corridor", OPPOSITE_LANE_SHIFT_IN));
-        if (!canRun()) {
+        // Single continuous safe-lane run; stop intake, reverse shooter, and raise flower arms at midpoint.
+        stopIntakeAtMidpoint = true;
+        try {
+            runDriveStep(-oppositeRunIn, 0, UNDER_HIVE_DRIVE_POWER,
+                    String.format(Locale.US, "Direct FWD %.0f in (intake & arms stop/up at midpoint)", oppositeRunIn));
+        } finally {
+            stopIntakeAtMidpoint = false;
             ballPusher.setPower(0);
             stopShooterReverseIntake();
-            return false;
+            setFlowersDown(false);
         }
-
-        // Split the safe-lane run at its midpoint so intake + reverse shooter stop halfway to Shoot 2.
-        double halfOppositeRunIn = oppositeRunIn / 2.0;
-        runDriveStep(-halfOppositeRunIn, 0, UNDER_HIVE_DRIVE_POWER,
-                String.format(Locale.US, "Direct FWD %.1f in (intake ON, first half)", halfOppositeRunIn));
-        ballPusher.setPower(0);
-        stopShooterReverseIntake();
         if (!canRun()) return false;
 
-        runDriveStep(-halfOppositeRunIn, 0, UNDER_HIVE_DRIVE_POWER,
-                String.format(Locale.US, "Direct FWD %.1f in (intake OFF, second half)", halfOppositeRunIn));
-        if (!canRun()) return false;
-
-        // Strafe RIGHT into the opposite shooting spot (22.5 in clear of Hive at 12 in start).
-        runDriveStep(0, -finalRightIn, FLOWER_DRIVE_POWER,
-                String.format(Locale.US, "RIGHT %.0f in to opposite shooting spot", finalRightIn));
+        // Brief settle after FWD 83.5 in, then strafe RIGHT using RUN_WITHOUT_ENCODER (same mode as TeleOp)
+        // with IMU heading hold locked to startYaw - 180 deg and slight forward bias to cancel the 4 in drift.
+        sleep(120);
+        boolean strafed = strafeOpenLoopWithImu(-finalRightIn, 0.65, -180.0, OPPOSITE_STRAFE_FWD_BIAS,
+                String.format(Locale.US, "RIGHT %.0f in (open-loop + IMU)", finalRightIn));
+        if (!strafed && canRun()) {
+            warnStep("DRIVE incomplete: RIGHT to opposite shooting spot");
+        }
         autoLog("FLOWER -> OPPOSITE SHOOT FINISHED");
         return canRun();
     }
 
     /**
+     * Pure sideways strafe in RUN_WITHOUT_ENCODER (matches TeleOp DualV31) with IMU heading hold.
+     * Negative strafeRightIn = RIGHT, positive = LEFT (same convention as move()).
+     */
+    private boolean strafeOpenLoopWithImu(double strafeRightIn, double speed,
+                                          double targetHeadingOffsetDeg, String label) {
+        return strafeOpenLoopWithImu(strafeRightIn, speed, targetHeadingOffsetDeg, 0.0, label);
+    }
+
+    /**
+     * Sideways strafe in RUN_WITHOUT_ENCODER with IMU heading hold and optional forward trim
+     * (positive fwdBias pulls gently toward chassis-forward to cancel backward mecanum drift).
+     */
+    private boolean strafeOpenLoopWithImu(double strafeRightIn, double speed,
+                                          double targetHeadingOffsetDeg, double fwdBias, String label) {
+        if (!canRun()) return false;
+        double targetTicks = Math.abs(strafeRightIn) * DRIVE_TICKS_PER_INCH * STRAFE_MULTIPLIER;
+        double strafeSign = -Math.signum(strafeRightIn); // -24 (RIGHT) -> +1: FL+, BL-, FR-, BR+
+        double baseSpeed = Math.abs(speed);
+        DcMotor[] motors = driveMotors();
+        int[] starts = new int[4];
+        for (int i = 0; i < 4; i++) {
+            starts[i] = motors[i].getCurrentPosition();
+            motors[i].setMode(DcMotor.RunMode.RUN_WITHOUT_ENCODER);
+        }
+        boolean useImu = imuInitialized && readShakeImu();
+        double yawBefore = useImu ? imuYaw : Double.NaN;
+        double targetYaw = useImu && hasInitialYaw
+                ? AngleUnit.normalizeDegrees(initialImuYaw + targetHeadingOffsetDeg)
+                : (useImu ? imuYaw : 0.0);
+
+        autoLog("DRIVE START: " + label);
+        autoMotion = true;
+        ElapsedTime timer = new ElapsedTime();
+        double timeout = Math.max(2.0, Math.abs(strafeRightIn) / (10.0 * Math.max(0.10, baseSpeed)) + 2.0);
+        boolean arrived = false;
+        try {
+            while (canRun() && timer.seconds() < timeout) {
+                updateShooter();
+                double sumTravel = 0;
+                for (int i = 0; i < 4; i++) {
+                    sumTravel += Math.abs(motors[i].getCurrentPosition() - starts[i]);
+                }
+                if (sumTravel / 4.0 >= targetTicks) {
+                    arrived = true;
+                    break;
+                }
+                double turn = 0.0;
+                if (useImu && readShakeImu()) {
+                    double error = headingDelta(targetYaw, imuYaw);
+                    turn = SHAKE_TURN_SIGN * Range.clip(0.03 * error, -0.25, 0.25);
+                }
+                double fl = fwdBias + strafeSign * baseSpeed + turn;
+                double bl = fwdBias - strafeSign * baseSpeed + turn;
+                double fr = fwdBias - strafeSign * baseSpeed - turn;
+                double br = fwdBias + strafeSign * baseSpeed - turn;
+                double max = Math.max(1.0, Math.max(Math.max(Math.abs(fl), Math.abs(bl)),
+                        Math.max(Math.abs(fr), Math.abs(br))));
+                frontLeft.setPower(fl / max);
+                backLeft.setPower(bl / max);
+                frontRight.setPower(fr / max);
+                backRight.setPower(br / max);
+                sleep(5);
+            }
+        } finally {
+            stopDrive();
+            autoMotion = false;
+        }
+        boolean yawAfterOk = imuInitialized && readShakeImu();
+        autoLog(String.format(Locale.US,
+                "SHOOT2 STRAFE DIAG: yaw %.1f -> %.1f | travel FL=%d BL=%d FR=%d BR=%d | arrived=%s",
+                yawBefore, yawAfterOk ? imuYaw : Double.NaN,
+                motors[0].getCurrentPosition() - starts[0],
+                motors[1].getCurrentPosition() - starts[1],
+                motors[2].getCurrentPosition() - starts[2],
+                motors[3].getCurrentPosition() - starts[3],
+                arrived));
+        if (arrived) autoLog("DRIVE FINISHED: " + label);
+        return arrived;
+    }
+
+    /**
      * Collects Pollen from the 2nd Flower right beside the opposite shooting spot (no turns needed):
-     *   BLUE: D1/E1 at (96, 0)   -> LEFT 15 in, FWD firstForwardIn (12 in), dwell, BACK firstForwardIn
-     *   RED:  B6/C6 at (48, 144) -> LEFT 15 in, FWD firstForwardIn (12 in), dwell, BACK firstForwardIn
-     * Leaves the robot 15 in closer to Loading Zone F2 / A5 for the diagonal park.
+     *   BLUE: D1/E1 at (96, 0)   -> LEFT 9 in, FWD firstForwardIn (12 in), dwell, BACK firstForwardIn
+     *   RED:  B6/C6 at (48, 144) -> LEFT 9 in, FWD firstForwardIn (12 in), dwell, BACK firstForwardIn
+     * Leaves the robot 9 in closer to Loading Zone F2 / A5 for the diagonal park.
      */
     private boolean visitSecondFlower() {
         autoLog("2ND FLOWER START: LEFT " + SECOND_FLOWER_LEFT_IN + " in, FWD " + firstForwardIn
@@ -965,8 +1061,12 @@ public class AutoNewShooterExtended extends LinearOpMode {
         startShooterReverseIntake();
         setFlowersDown(true);
 
-        // Strafe LEFT 9 in to line up squarely with the Flower opening (12 in clear of wall at default).
-        runDriveStep(0, SECOND_FLOWER_LEFT_IN, FLOWER_DRIVE_POWER, "LEFT 9 to 2nd Flower (arms lowering)");
+        // Strafe LEFT 9 in using open-loop + IMU heading hold (matches TeleOp) to line up squarely.
+        if (!strafeOpenLoopWithImu(SECOND_FLOWER_LEFT_IN, 0.65, -180.0,
+                String.format(Locale.US, "LEFT %.0f to 2nd Flower (arms lowering)", SECOND_FLOWER_LEFT_IN))
+                && canRun()) {
+            warnStep("DRIVE incomplete: LEFT to 2nd Flower");
+        }
         if (!canRun()) return false;
 
         // Push straight in to collect Pollen, dwell, then back straight out.
@@ -1039,7 +1139,7 @@ public class AutoNewShooterExtended extends LinearOpMode {
         }
     }
 
-    /** Fires up to SHOTS balls while preserving enough time to Park before AUTO_LIMIT_SEC. */
+    /** Fires up to SECOND_VOLLEY_SHOTS balls while preserving enough time to Park before AUTO_LIMIT_SEC. */
     private void shootSecondVolley(String label, double parkReserveSec) {
         if (!canRun() || shooterFault) return;
         double hardDeadlineSec = AUTO_LIMIT_SEC - parkReserveSec;
@@ -1049,7 +1149,7 @@ public class AutoNewShooterExtended extends LinearOpMode {
         }
         autoLog(label + " START | reserve=" + parkReserveSec + "s");
         waitForRPM(Math.min(SECOND_VOLLEY_RPM_WAIT_SEC, Math.max(0.0, hardDeadlineSec - matchTimer.seconds())), 1);
-        for (int shot = 1; shot <= SHOTS && canRun() && !shooterFault; shot++) {
+        for (int shot = 1; shot <= SECOND_VOLLEY_SHOTS && canRun() && !shooterFault; shot++) {
             if (matchTimer.seconds() >= hardDeadlineSec) {
                 warnStep(label + " stopped early at shot " + shot + " to park");
                 break;
@@ -1067,7 +1167,7 @@ public class AutoNewShooterExtended extends LinearOpMode {
             } finally {
                 if (v2.gatePushing) v2.commandGate(false);
             }
-            if (shot < SHOTS) {
+            if (shot < SECOND_VOLLEY_SHOTS) {
                 double remaining = hardDeadlineSec - matchTimer.seconds();
                 long gapMs = Math.max(0, FAST_SHOT_INTERVAL_MS - (GATE_OPEN_MS + GATE_CLOSE_MS));
                 if (remaining * 1000.0 > gapMs) pauseAndControlShooter(gapMs);
@@ -1086,11 +1186,11 @@ public class AutoNewShooterExtended extends LinearOpMode {
         return Math.max(0.0, FIELD_SIZE_IN - 2.0 * ROBOT_HALF_IN - 2.0 * firstForwardIn);
     }
 
-    /** After turning to face away from Hive at opposite shooting spot, backward distance to Loading Zone row. */
+    /** Backward distance from opposite shooting spot to the Loading Zone half nearest the perpendicular wall. */
     private double oppositeParkBackIn() {
         double oppositeY = FIELD_SIZE_IN - ROBOT_HALF_IN - firstForwardIn;
         double parkY = ROBOT_HALF_IN + firstForwardIn + remainingForward();
-        return oppositeY - parkY;
+        return Math.max(0.0, oppositeY - parkY - PARK_SHIFT_TOWARD_WALL_IN);
     }
 
     /** Brief chassis-forward motion followed immediately by a return to the starting counts. */
@@ -1206,6 +1306,13 @@ public class AutoNewShooterExtended extends LinearOpMode {
                 minTravel = Math.min(minTravel, Math.abs(now - starts[i]));
             }
             if (minTravel > 15) encoderMoved = true;
+            if (stopIntakeAtMidpoint && largestDelta > 0 && minTravel >= largestDelta / 2) {
+                stopIntakeAtMidpoint = false;
+                ballPusher.setPower(0);
+                stopShooterReverseIntake();
+                setFlowersDown(false);
+                autoLog("MIDPOINT: intake & reverse shooter stopped, flower arms raised");
+            }
             if (maxError <= POSITION_TOLERANCE_TICKS) {
                 arrived = true;
                 break;
@@ -1312,14 +1419,20 @@ public class AutoNewShooterExtended extends LinearOpMode {
         }
     }
 
-    /** V2 readiness is used only for the initial shot; original 3s timeout retained. */
+    /** Shoot as soon as the 150 ms measured RPM reaches targetRPM once (with timeout fallback). */
     private boolean waitForRPM(double seconds, int shotNumber) {
         ElapsedTime wait = new ElapsedTime();
         ElapsedTime rpmTelemetryTimer = new ElapsedTime();
         while (canRun() && wait.seconds() < seconds) {
             updateShooter();
             if (shooterFault) return false;
-            if (v2.ready()) return true;
+            double measured = v2.fastRPM();
+            if (!Double.isFinite(measured)) measured = actualRPM;
+            if (Double.isFinite(measured) && measured >= targetRPM) {
+                autoLog(String.format(Locale.US,
+                        "RPM REACHED: %.0f / %.0f RPM after %.2fs wait", measured, targetRPM, wait.seconds()));
+                return true;
+            }
             if (rpmTelemetryTimer.milliseconds() >= 150) {
                 telemetry.addData("Shot", "%d / %d", shotNumber, SHOTS);
                 telemetry.addData("Predictive V2", v2.status());
@@ -1330,6 +1443,8 @@ public class AutoNewShooterExtended extends LinearOpMode {
             }
             sleep(5);
         }
+        autoLog(String.format(Locale.US,
+                "RPM WAIT TIMEOUT: %.0f / %.0f RPM after %.2fs", actualRPM, targetRPM, wait.seconds()));
         return false;
     }
 
@@ -1474,9 +1589,9 @@ public class AutoNewShooterExtended extends LinearOpMode {
         private static final long RPM_HISTORY_MAX_GAP_NS = 300_000_000L;
         private static final long VOLTAGE_READ_NS = 100_000_000L;
         private static final long VOLTAGE_MAX_AGE_NS = 500_000_000L;
-        // Allow immediate full power on spin-up (still clamped by currentDutyCap at SHOOTER_CURRENT_SOFT_A).
-        private static final double START_POWER = 1.0;
-        private static final double STARTUP_POWER_RAMP_PER_S = 0.0;
+        // Gentle spin-up ramp to avoid tripping SHOOTER OVER CURRENT (>5 A for 300 ms) on dead-stop launch.
+        private static final double START_POWER = 0.70;
+        private static final double STARTUP_POWER_RAMP_PER_S = 0.80;
         private static final double OVERSPEED_SAFETY_RPM = 300.0; // exceptional coast only
         private static final double RPM_READY_BAND = 10.0;
         private static final double RPM_FAST_READY_BAND = 25.0;
@@ -1560,7 +1675,7 @@ public class AutoNewShooterExtended extends LinearOpMode {
         private final int[] rpmHistoryPosition = new int[64];
         private int rpmHistoryHead, rpmHistorySize;
         // Original fixed gate positions/timing. No INIT or match adjustments.
-        private static final double GATE_CLOSED = 0.189;
+        private static final double GATE_CLOSED = 0.170; // matched to DualV31
         private static final double GATE_DEFAULT_OPEN = 0.349;
         private static final long GATE_OPEN_MS = 150;
         private static final long GATE_RESET_MS = 250;
