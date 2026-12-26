@@ -124,10 +124,11 @@ public class AndroidPredictiveShooterDualV31 extends LinearOpMode {
     // ===== FLOWER SERVO SETTINGS (logical position 0.0 to 1.0) =====
     // Tune each UP position to hold the flower without pushing into a hard stop.
     // A positional servo supplies its own holding torque; there is no force command.
-    private static final double FLOWER1_STANDING_POSITION = 0.10;
-    private static final double FLOWER1_DOWN_POSITION = 0.75;
-    private static final double FLOWER2_STANDING_POSITION = 0.10;
-    private static final double FLOWER2_DOWN_POSITION = 0.75;
+    // Polarity matches AutoNewShooterExtended.java: 0.75 = physical UP (INIT), 0.15 = physical DOWN.
+    private static final double FLOWER1_STANDING_POSITION = 0.75;
+    private static final double FLOWER1_DOWN_POSITION = 0.15;
+    private static final double FLOWER2_STANDING_POSITION = 0.75;
+    private static final double FLOWER2_DOWN_POSITION = 0.15;
     // Preserve the previous direction. Set true only if left linkage is mirrored.
     private static final boolean FLOWER2_REVERSED = false;
     // Refresh commanded positions at 2 Hz, not every fast shooter iteration.

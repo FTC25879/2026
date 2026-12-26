@@ -128,6 +128,13 @@ public class AutoNewShooterExtended extends LinearOpMode {
     private static final double FLOWER_INTAKE_POWER = 0.90;       // strong pull-through torque without slamming at full 1.0
     private static final double FLOWER_INTAKE_BURP_POWER = -0.50; // firm enough to break a jam (still <~half a turn)
     private static final long FLOWER_INTAKE_BURP_MS = 160;        // hard-capped reverse pulse before shaking back
+    private static final double INTAKE_JAM_AMPS = 4.5;            // log1225: normal 0.9-1.4 A, jam 6.2-9.99 A
+    private static final int INTAKE_JAM_MAX_TICKS = 20;           // log1225: normal +300..+400 ticks/150ms, jam -1..0
+    private static final long INTAKE_JAM_CONFIRM_NS = 150_000_000L; // sustained stall >=150 ms ignores 1-frame startup spike
+    private static final double INTAKE_UNJAM_POWER = -0.60;       // brief reverse pulse to clear wedged Pollen
+    private static final long INTAKE_UNJAM_MS = 180;
+    private static final long INTAKE_UNJAM_COOLDOWN_MS = 350;
+    private static final int INTAKE_UNJAM_MAX_RETRIES = 3;
     private static final double INTAKE_REVERSE_SHOOTER_RPM = 300.0;
     private static final double INTAKE_REVERSE_MAX_DUTY = 0.45;
     private static final double OPPOSITE_LANE_SHIFT_IN = 5.0;     // adjusted for 3 in extra standoff -> x=111 (BLUE) / x=33 (RED)
@@ -144,6 +151,14 @@ public class AutoNewShooterExtended extends LinearOpMode {
     private static final long FLOWER_RAISE_MS = 350;
     private boolean intakeReverseActive;
     private boolean stopIntakeAtMidpoint;
+    private long lastIntakeAmpLogNs;
+    private double intakePeakAmps;
+    private int lastIntakeLogPos;
+    private long intakeJamSinceNs;
+    private long intakeUnjamUntilNs;
+    private long intakeUnjamCooldownUntilNs;
+    private int intakeUnjamCount;
+    private boolean intakeUnjamming;
     private int revLastPos;
     private long revLastNs;
     private boolean hasInitialYaw;
@@ -167,14 +182,17 @@ public class AutoNewShooterExtended extends LinearOpMode {
     private static final double MIN_TIME_FOR_SECOND_FLOWER_SEC = 6.0;
     private static final double MIN_TIME_FOR_UNDER_HIVE_SEC = 8.5;
 
-    // Optional Flower adapter servos (same hardware names as DualV31; polarity swapped so INIT holds UP).
+    // Optional Flower adapter servos (same hardware names & calibrated positions as DualV31).
     private static final double FLOWER1_STANDING_POSITION = 0.75;
-    private static final double FLOWER1_DOWN_POSITION = 0.10;
+    private static final double FLOWER1_DOWN_POSITION = 0.15;
     private static final double FLOWER2_STANDING_POSITION = 0.75;
-    private static final double FLOWER2_DOWN_POSITION = 0.10;
+    private static final double FLOWER2_DOWN_POSITION = 0.15;
     private static final boolean FLOWER2_REVERSED = false;
 
     // Optional AprilTag camera check (same C270 640x480 cluster setup as DualV31).
+    // Disabled (false) to save CPU, USB bandwidth, battery, and INIT time while camera is unused in Auto.
+    // To re-enable the webcam & AprilTag pipeline later, simply flip VISION_ENABLED back to true.
+    private static final boolean VISION_ENABLED = false;
     private enum AllianceFilter { ANY, RED, BLUE }
     private AllianceFilter allianceFilter = AllianceFilter.ANY;
     private boolean lastX;
@@ -197,8 +215,10 @@ public class AutoNewShooterExtended extends LinearOpMode {
     // ---------- Shooter: standalone Predictive V2 runtime controller ----------
     private static final double MAX_RPM_WAIT_SEC = 3.0; // FIRST shot only
     private static final double SECOND_VOLLEY_RPM_WAIT_SEC = 2.0;
+    private static final double PER_SHOT_RPM_WAIT_SEC = 1.5;
+    private static final double SHOOT_RPM_TOLERANCE = 10.0; // only shoot when within targetRPM +/- 10 RPM
     private static final int SHOTS = 4;
-    private static final int SECOND_VOLLEY_SHOTS = 6; // extra 2 pulses catch late-arriving balls (guarded by park deadline)
+    private static final int SECOND_VOLLEY_SHOTS = 5; // extra 1 pulse catches late-arriving balls (guarded by park deadline)
     private static final long GATE_OPEN_MS = 150; // match Dec 10 V2 TeleOp
     private static final long GATE_CLOSE_MS = 250;
     private static final double GATE_CLOSED = 0.170; // matched to DualV31
@@ -351,7 +371,8 @@ public class AutoNewShooterExtended extends LinearOpMode {
                     branchTaken = "DIRECT FLOWER -> OPPOSITE SIDE SHOOT";
                     autoLog(branchTaken);
                     if (modelLoaded && !shooterFault && canRun()) {
-                        startShooter();
+                        // Already started before the RIGHT 26.5 in strafe; only start if not yet enabled.
+                        if (!shooterEnabled) startShooter();
                         shootSecondVolley("OPPOSITE-SIDE VOLLEY", PARK_RESERVE_OPPOSITE_SIDE_SEC);
                     }
                     double timeLeftForSecondFlower = AUTO_LIMIT_SEC - matchTimer.seconds();
@@ -476,8 +497,19 @@ public class AutoNewShooterExtended extends LinearOpMode {
     private boolean shootFastBall(int shot, boolean rpmReady) {
         if (!canRun() || shooterFault) return false;
         if (shot == 1) {
-            telemetry.addData("First shot RPM", rpmReady ? "READY" : "3s TIMEOUT - SHOOT ANYWAY");
+            telemetry.addData("First shot RPM", rpmReady ? "IN BAND (+/-10)" : "TIMEOUT - SKIPPED");
             telemetry.update();
+            if (!rpmReady) {
+                autoLog(String.format(Locale.US,
+                        "SHOT 1 skipped: RPM %.0f outside %.0f +/- %.0f",
+                        currentShooterRPM(), targetRPM, SHOOT_RPM_TOLERANCE));
+                return false;
+            }
+        } else if (!waitForRPM(PER_SHOT_RPM_WAIT_SEC, shot, SHOTS)) {
+            autoLog(String.format(Locale.US,
+                    "SHOT %d skipped: RPM %.0f outside %.0f +/- %.0f",
+                    shot, currentShooterRPM(), targetRPM, SHOOT_RPM_TOLERANCE));
+            return false;
         }
         if (!waitForGateAvailable() || !openShot(shot)) return false;
         try {
@@ -748,6 +780,12 @@ public class AutoNewShooterExtended extends LinearOpMode {
     }
 
     private void initializeVision() {
+        // Skip opening the webcam when VISION_ENABLED is false (flip flag to true to restore).
+        if (!VISION_ENABLED) {
+            cameraStatus = "DISABLED (VISION_ENABLED=false)";
+            initTagPreview = "DISABLED";
+            return;
+        }
         try {
             List<WebcamName> webcams = hardwareMap.getAll(WebcamName.class);
             if (webcams.isEmpty()) {
@@ -784,6 +822,7 @@ public class AutoNewShooterExtended extends LinearOpMode {
     }
 
     private void updateInitCameraPreview() {
+        if (!VISION_ENABLED) return;
         if (visionPortal == null || aprilTags == null) {
             initTagPreview = "NO CAMERA";
             return;
@@ -903,8 +942,10 @@ public class AutoNewShooterExtended extends LinearOpMode {
         autoLog("FLOWER INTAKE PUMP START (" + FLOWER_INTAKE_PHASE_MS + " ms x2, shake=" + FLOWER_SHAKE_BACK_IN + " in)");
         pauseForFlower(FLOWER_INTAKE_PHASE_MS);
         // Quick back/forward pump to break up bridged/stuck Pollen inside the Flower chute.
-        // Gentle brief reverse nudge (100 ms at -0.30) to unpinch wedged balls without spinning multiple turns,
+        // Gentle brief reverse nudge to unpinch wedged balls without spinning multiple turns,
         // then immediately resume forward intake during the back/forward pump.
+        intakeUnjamming = false;
+        intakeJamSinceNs = 0;
         ballPusher.setPower(FLOWER_INTAKE_BURP_POWER);
         pauseForFlower(FLOWER_INTAKE_BURP_MS);
         ballPusher.setPower(FLOWER_INTAKE_POWER);
@@ -953,11 +994,17 @@ public class AutoNewShooterExtended extends LinearOpMode {
         }
         if (!canRun()) return false;
 
-        // Brief settle after FWD 83.5 in, then strafe RIGHT using RUN_WITHOUT_ENCODER (same mode as TeleOp)
+        // Start launcher spin-up before the RIGHT strafe (intake & reverse shooter are already stopped at midpoint)
+        // so the wheel gains ~1.2s of head start before Shoot 2.
+        if (modelLoaded && !shooterFault && canRun()) {
+            startShooter();
+            updateShooter();
+        }
+        // Brief settle after FWD 84 in, then strafe RIGHT using RUN_WITHOUT_ENCODER (same mode as TeleOp)
         // with IMU heading hold locked to startYaw - 180 deg and slight forward bias to cancel the 4 in drift.
-        sleep(120);
+        pauseForFlower(120);
         boolean strafed = strafeOpenLoopWithImu(-finalRightIn, 0.65, -180.0, OPPOSITE_STRAFE_FWD_BIAS,
-                String.format(Locale.US, "RIGHT %.0f in (open-loop + IMU)", finalRightIn));
+                String.format(Locale.US, "RIGHT %.1f in (open-loop + IMU, shooter spinning up)", finalRightIn));
         if (!strafed && canRun()) {
             warnStep("DRIVE incomplete: RIGHT to opposite shooting spot");
         }
@@ -1148,8 +1195,21 @@ public class AutoNewShooterExtended extends LinearOpMode {
             return;
         }
         autoLog(label + " START | reserve=" + parkReserveSec + "s");
-        waitForRPM(Math.min(SECOND_VOLLEY_RPM_WAIT_SEC, Math.max(0.0, hardDeadlineSec - matchTimer.seconds())), 1);
         for (int shot = 1; shot <= SECOND_VOLLEY_SHOTS && canRun() && !shooterFault; shot++) {
+            double remaining = hardDeadlineSec - matchTimer.seconds();
+            if (remaining <= 0.0) {
+                warnStep(label + " stopped early at shot " + shot + " to park");
+                break;
+            }
+            double rpmWaitBudget = Math.min(
+                    shot == 1 ? SECOND_VOLLEY_RPM_WAIT_SEC : PER_SHOT_RPM_WAIT_SEC,
+                    remaining);
+            if (!waitForRPM(rpmWaitBudget, shot, SECOND_VOLLEY_SHOTS)) {
+                warnStep(String.format(Locale.US,
+                        "%s shot %d skipped: RPM %.0f outside %.0f +/- %.0f",
+                        label, shot, currentShooterRPM(), targetRPM, SHOOT_RPM_TOLERANCE));
+                continue;
+            }
             if (matchTimer.seconds() >= hardDeadlineSec) {
                 warnStep(label + " stopped early at shot " + shot + " to park");
                 break;
@@ -1168,9 +1228,9 @@ public class AutoNewShooterExtended extends LinearOpMode {
                 if (v2.gatePushing) v2.commandGate(false);
             }
             if (shot < SECOND_VOLLEY_SHOTS) {
-                double remaining = hardDeadlineSec - matchTimer.seconds();
+                double postRemaining = hardDeadlineSec - matchTimer.seconds();
                 long gapMs = Math.max(0, FAST_SHOT_INTERVAL_MS - (GATE_OPEN_MS + GATE_CLOSE_MS));
-                if (remaining * 1000.0 > gapMs) pauseAndControlShooter(gapMs);
+                if (postRemaining * 1000.0 > gapMs) pauseAndControlShooter(gapMs);
             }
         }
         autoLog(label + " DONE | gates=" + gateCycles);
@@ -1370,12 +1430,74 @@ public class AutoNewShooterExtended extends LinearOpMode {
         shooter.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.BRAKE);
         revLastPos = shooter.getCurrentPosition();
         revLastNs = System.nanoTime();
+        lastIntakeAmpLogNs = 0;
+        intakePeakAmps = 0.0;
+        resetIntakeJamState();
+        try { lastIntakeLogPos = ballPusher.getCurrentPosition(); } catch (RuntimeException ignored) { lastIntakeLogPos = 0; }
         intakeReverseActive = true;
         shooter.setPower(-0.18);
     }
 
+    private void resetIntakeJamState() {
+        intakeJamSinceNs = 0;
+        intakeUnjamUntilNs = 0;
+        intakeUnjamCooldownUntilNs = 0;
+        intakeUnjamCount = 0;
+        intakeUnjamming = false;
+    }
+
+    /** Logs ballPusher current (amps) & encoder delta every ~150 ms, and triggers a non-blocking unjam pulse on sustained stall. */
+    private void logIntakeAmpsIfDue(long now) {
+        if (lastIntakeAmpLogNs != 0 && now - lastIntakeAmpLogNs < 150_000_000L) return;
+        lastIntakeAmpLogNs = now;
+        double amps = Double.NaN;
+        if (ballPusher instanceof DcMotorEx) {
+            try { amps = ((DcMotorEx) ballPusher).getCurrent(CurrentUnit.AMPS); }
+            catch (RuntimeException ignored) { amps = Double.NaN; }
+        }
+        if (Double.isFinite(amps) && amps > intakePeakAmps) intakePeakAmps = amps;
+        int pos = 0;
+        try { pos = ballPusher.getCurrentPosition(); } catch (RuntimeException ignored) {}
+        int dPos = pos - lastIntakeLogPos;
+        lastIntakeLogPos = pos;
+        double pwr = ballPusher.getPower();
+        autoLog(String.format(Locale.US,
+                "INTAKE AMPS: pwr=%+.2f | amps=%.2f | peak=%.2f | pos=%d | dPos=%d",
+                pwr, amps, intakePeakAmps, pos, dPos));
+
+        if (!intakeUnjamming
+                && now >= intakeUnjamCooldownUntilNs
+                && intakeUnjamCount < INTAKE_UNJAM_MAX_RETRIES
+                && pwr > 0.5) {
+            if (Double.isFinite(amps) && amps >= INTAKE_JAM_AMPS && Math.abs(dPos) <= INTAKE_JAM_MAX_TICKS) {
+                if (intakeJamSinceNs == 0) {
+                    intakeJamSinceNs = now;
+                } else if (now - intakeJamSinceNs >= INTAKE_JAM_CONFIRM_NS) {
+                    intakeUnjamCount++;
+                    intakeUnjamming = true;
+                    intakeJamSinceNs = 0;
+                    intakeUnjamUntilNs = now + INTAKE_UNJAM_MS * 1_000_000L;
+                    ballPusher.setPower(INTAKE_UNJAM_POWER);
+                    autoLog(String.format(Locale.US,
+                            "INTAKE JAM DETECTED: amps=%.2f | dPos=%d -> unjam #%d (%.2f for %dms)",
+                            amps, dPos, intakeUnjamCount, INTAKE_UNJAM_POWER, INTAKE_UNJAM_MS));
+                }
+            } else {
+                intakeJamSinceNs = 0;
+            }
+        }
+    }
+
     private void updateShooterReverseIntake() {
         long now = System.nanoTime();
+        if (intakeUnjamming && now >= intakeUnjamUntilNs) {
+            ballPusher.setPower(FLOWER_INTAKE_POWER);
+            intakeUnjamming = false;
+            intakeJamSinceNs = 0;
+            intakeUnjamCooldownUntilNs = now + INTAKE_UNJAM_COOLDOWN_MS * 1_000_000L;
+            autoLog(String.format(Locale.US,
+                    "INTAKE UNJAM #%d DONE -> resumed %+.2f", intakeUnjamCount, FLOWER_INTAKE_POWER));
+        }
         double dt = (now - revLastNs) / 1e9;
         if (dt < 0.020) return;
         int pos = shooter.getCurrentPosition();
@@ -1388,9 +1510,15 @@ public class AutoNewShooterExtended extends LinearOpMode {
         shooterPower = cmd;
         actualRPM = Math.abs(signedRPM);
         shooter.setPower(cmd);
+        logIntakeAmpsIfDue(now);
     }
 
     private void stopShooterReverseIntake() {
+        if (intakeReverseActive) {
+            autoLog(String.format(Locale.US, "INTAKE AMPS END: peak=%.2f A | unjams=%d",
+                    intakePeakAmps, intakeUnjamCount));
+        }
+        resetIntakeJamState();
         intakeReverseActive = false;
         shooterPower = 0;
         shooter.setPower(0);
@@ -1419,32 +1547,54 @@ public class AutoNewShooterExtended extends LinearOpMode {
         }
     }
 
-    /** Shoot as soon as the 150 ms measured RPM reaches targetRPM once (with timeout fallback). */
+    private double currentShooterRPM() {
+        double measured = v2.fastRPM();
+        return Double.isFinite(measured) ? measured : actualRPM;
+    }
+
+    private boolean isRpmInBand(double measured) {
+        return Double.isFinite(measured) && Math.abs(measured - targetRPM) <= SHOOT_RPM_TOLERANCE;
+    }
+
     private boolean waitForRPM(double seconds, int shotNumber) {
+        return waitForRPM(seconds, shotNumber, SHOTS);
+    }
+
+    /** Shoot only when measured RPM is within targetRPM +/- SHOOT_RPM_TOLERANCE (with bounded timeout). */
+    private boolean waitForRPM(double seconds, int shotNumber, int totalShots) {
         ElapsedTime wait = new ElapsedTime();
         ElapsedTime rpmTelemetryTimer = new ElapsedTime();
+        double measured = currentShooterRPM();
         while (canRun() && wait.seconds() < seconds) {
             updateShooter();
             if (shooterFault) return false;
-            double measured = v2.fastRPM();
-            if (!Double.isFinite(measured)) measured = actualRPM;
-            if (Double.isFinite(measured) && measured >= targetRPM) {
+            measured = currentShooterRPM();
+            if (isRpmInBand(measured)) {
                 autoLog(String.format(Locale.US,
-                        "RPM REACHED: %.0f / %.0f RPM after %.2fs wait", measured, targetRPM, wait.seconds()));
+                        "RPM IN BAND: %.0f / %.0f (+/-%.0f) RPM after %.2fs wait (shot %d/%d)",
+                        measured, targetRPM, SHOOT_RPM_TOLERANCE, wait.seconds(), shotNumber, totalShots));
                 return true;
             }
             if (rpmTelemetryTimer.milliseconds() >= 150) {
-                telemetry.addData("Shot", "%d / %d", shotNumber, SHOTS);
+                telemetry.addData("Shot", "%d / %d", shotNumber, totalShots);
                 telemetry.addData("Predictive V2", v2.status());
-                telemetry.addData("RPM", "%.0f / %.0f", actualRPM, targetRPM);
+                telemetry.addData("RPM", "%.0f / %.0f (+/-%.0f)", measured, targetRPM, SHOOT_RPM_TOLERANCE);
                 telemetry.addData("RPM wait", "%.1f / %.1f sec", wait.seconds(), seconds);
                 telemetry.update();
                 rpmTelemetryTimer.reset();
             }
             sleep(5);
         }
+        measured = currentShooterRPM();
+        if (isRpmInBand(measured)) {
+            autoLog(String.format(Locale.US,
+                    "RPM IN BAND: %.0f / %.0f (+/-%.0f) RPM after %.2fs wait (shot %d/%d)",
+                    measured, targetRPM, SHOOT_RPM_TOLERANCE, wait.seconds(), shotNumber, totalShots));
+            return true;
+        }
         autoLog(String.format(Locale.US,
-                "RPM WAIT TIMEOUT: %.0f / %.0f RPM after %.2fs", actualRPM, targetRPM, wait.seconds()));
+                "RPM WAIT TIMEOUT: %.0f / %.0f (+/-%.0f) RPM after %.2fs (shot %d/%d)",
+                measured, targetRPM, SHOOT_RPM_TOLERANCE, wait.seconds(), shotNumber, totalShots));
         return false;
     }
 
@@ -1489,6 +1639,7 @@ public class AutoNewShooterExtended extends LinearOpMode {
     }
 
     private void stopShooter() {
+        resetIntakeJamState();
         intakeReverseActive = false;
         shooterEnabled = false;
         v2.stop();
